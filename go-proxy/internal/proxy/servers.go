@@ -95,9 +95,15 @@ func NewAPIHandler(d ServerDeps) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if r.URL.Path == "/" {
+			w.Header().Set("Location", "admin/ui/")
+			w.WriteHeader(http.StatusFound)
+			return
+		}
 		if r.URL.Path == "/admin/ui" || strings.HasPrefix(r.URL.Path, "/admin/ui/") {
 			if r.URL.Path == "/admin/ui" {
-				http.Redirect(w, r, "/admin/ui/", http.StatusMovedPermanently)
+				w.Header().Set("Location", "ui/")
+				w.WriteHeader(http.StatusFound)
 				return
 			}
 			uiHandler.ServeHTTP(w, r)
@@ -606,8 +612,21 @@ func (s *statusRecorder) Flush() {
 	}
 }
 
+func isLoopbackRemote(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
+}
+
 func checkAuth(cfg *config.Store, r *http.Request) bool {
-	tok := cfg.Get().ProxyToken
+	c := cfg.Get()
+	if c.TrustLoopbackAdmin && strings.HasPrefix(r.URL.Path, "/admin/") && isLoopbackRemote(r.RemoteAddr) {
+		return true
+	}
+	tok := c.ProxyToken
 	if tok == "" {
 		return true
 	}

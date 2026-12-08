@@ -6,6 +6,14 @@ export function setToken(tok: string) {
   localStorage.setItem('pi_proxy_token', tok);
 }
 
+export function resolvePath(path: string): string {
+  if (!path.startsWith('/')) return path;
+  const p = window.location.pathname;
+  const idx = p.indexOf('/admin/ui');
+  const prefix = idx > 0 ? p.slice(0, idx) : '';
+  return `${prefix}${path}`;
+}
+
 export async function apiFetch<T = any>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   const tok = getToken();
@@ -15,7 +23,7 @@ export async function apiFetch<T = any>(path: string, init: RequestInit = {}): P
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  const res = await fetch(path, { ...init, headers });
+  const res = await fetch(resolvePath(path), { ...init, headers });
   const text = await res.text();
   let data: any = null;
   try {
@@ -30,10 +38,11 @@ export async function apiFetch<T = any>(path: string, init: RequestInit = {}): P
 }
 
 export function withTokenQuery(path: string): string {
+  const resolved = resolvePath(path);
   const tok = getToken();
-  if (!tok) return path;
-  const sep = path.includes('?') ? '&' : '?';
-  return `${path}${sep}token=${encodeURIComponent(tok)}`;
+  if (!tok) return resolved;
+  const sep = resolved.includes('?') ? '&' : '?';
+  return `${resolved}${sep}token=${encodeURIComponent(tok)}`;
 }
 
 export function formatBytes(n: number): string {

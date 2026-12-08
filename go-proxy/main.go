@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"log"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"syscall"
+	"time"
 
 	"pi-proxy/internal/arena"
 	"pi-proxy/internal/aws"
@@ -21,6 +24,7 @@ import (
 	"pi-proxy/internal/jobs"
 	"pi-proxy/internal/lsp"
 	"pi-proxy/internal/mcp"
+	"pi-proxy/internal/mcpserver"
 	"pi-proxy/internal/proxy"
 	"pi-proxy/internal/strata"
 )
@@ -30,7 +34,51 @@ func main() {
 		runExportCLI(os.Args[2:])
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "mcp-server" {
+		runMCPServer()
+		return
+	}
 	runServe()
+}
+
+func generateToken() string {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("pi-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+func runMCPServer() {
+	exeDir, _ := os.Executable()
+	baseDir := envStr("PI_SANDBOX_DIR", filepath.Dir(exeDir))
+	strataHost := envStr("STRATA_HOST", "127.0.0.1")
+	strataPort := envInt("STRATA_PORT", 8080)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	proxyToken := os.Getenv("PI_PROXY_TOKEN")
+	if proxyToken == "" {
+		proxyToken = generateToken()
+	}
+	cleanup, err := startProxyRuntime(ctx, baseDir, proxyToken, true, false)
+	if err != nil {
+		log.Printf("[pi-proxy] warning: resident proxy startup failed: %v", err)
+	} else {
+		defer cleanup()
+	}
+
+	srv := mcpserver.New(mcpserver.Config{
+		SandboxDir:       baseDir,
+		StrataURL:        fmt.Sprintf("http://%s:%d", strataHost, strataPort),
+		AllowedLocalRoot: os.Getenv("PI_ALLOWED_LOCAL_ROOT"),
+		WorkspacesDir:    envStr("PI_WORKSPACES_DIR", filepath.Join(baseDir, "workspaces")),
+		ProxyToken:       proxyToken,
+	})
+	if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil {
+		log.Fatalf("mcp-server error: %v", err)
+	}
 }
 
 func runExportCLI(args []string) {
@@ -49,6 +97,21 @@ func runExportCLI(args []string) {
 func runServe() {
 	exeDir, _ := os.Executable()
 	baseDir := filepath.Dir(exeDir)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	trustLoopback := envStr("PI_ADMIN_TRUST_LOOPBACK", "false") == "true"
+	cleanup, err := startProxyRuntime(ctx, baseDir, os.Getenv("PI_PROXY_TOKEN"), trustLoopback, true)
+	if err != nil {
+		log.Fatalf("proxy startup: %v", err)
+	}
+	defer cleanup()
+
+	<-ctx.Done()
+	log.Println("[pi-proxy] shutting down")
+}
+
+func startProxyRuntime(ctx context.Context, baseDir, proxyToken string, trustLoopbackAdmin, fatalOnListenErr bool) (func(), error) {
 	logDir := envStr("PI_LOG_DIR", filepath.Join(baseDir, "logs"))
 	allowlist := envStr("PI_ALLOWLIST", filepath.Join(baseDir, "allowlist.json"))
 
@@ -57,44 +120,45 @@ func runServe() {
 
 	apiLog, err := binlog.NewLogger(filepath.Join(logDir, "api-audit.bin"), maxBytes, maxFiles)
 	if err != nil {
-		log.Fatalf("apiLog init: %v", err)
+		return nil, fmt.Errorf("apiLog init: %w", err)
 	}
 	egressLog, err := binlog.NewLogger(filepath.Join(logDir, "egress.bin"), maxBytes, maxFiles)
 	if err != nil {
-		log.Fatalf("egressLog init: %v", err)
+		return nil, fmt.Errorf("egressLog init: %w", err)
 	}
 	ctrlLog, err := binlog.NewLogger(filepath.Join(logDir, "control.bin"), maxBytes, maxFiles)
 	if err != nil {
-		log.Fatalf("ctrlLog init: %v", err)
+		return nil, fmt.Errorf("ctrlLog init: %w", err)
 	}
 
 	cfg := config.NewStore(config.RuntimeConfig{
-		BindHost:          envStr("PI_PROXY_BIND", "0.0.0.0"),
-		APIPort:           envInt("PI_API_PROXY_PORT", 18080),
-		EgressPort:        envInt("PI_EGRESS_PROXY_PORT", 18888),
-		StrataHost:        envStr("STRATA_HOST", "127.0.0.1"),
-		StrataPort:        envInt("STRATA_PORT", 8080),
-		StrataConcurrency: envInt("PI_STRATA_CONCURRENCY", 1),
-		ProxyToken:        os.Getenv("PI_PROXY_TOKEN"),
-		Workspace:         os.Getenv("PI_WORKSPACE"),
-		LogDir:            logDir,
-		SessionsDir:       envStr("PI_SESSIONS_DIR", filepath.Join(logDir, "sessions")),
-		MaxLogBytes:       maxBytes,
-		MaxLogFiles:       maxFiles,
-		AllowlistPath:     allowlist,
-		AutoHealEnabled:   envStr("PI_AUTO_HEAL", "true") == "true",
-		HealthIntervalSec: envInt("PI_HEALTH_INTERVAL_SEC", 10),
-		MaxCommandWorkers: envInt("PI_MAX_CMD_WORKERS", 4),
-		GHExe:             envStr("GH_EXE", "gh"),
-		ESPProfile:        envStr("ESP_IDF_PROFILE", findDefaultESPProfile()),
-		AWSEmuPort:        envInt("PI_AWS_EMU_PORT", 0),
-		AWSEmuTargetPort:  envInt("PI_AWS_EMU_TARGET_PORT", 9297),
-		AWSEmuCAPath:      os.Getenv("PI_AWS_EMU_CA"),
-		AWSEmuContainer:   os.Getenv("PI_AWS_EMU_CONTAINER"),
-		SaaSConfigPath:    envStr("PI_SAAS_CONFIG", filepath.Join(logDir, "saas-config.json")),
-		SaaSBaseURL:       os.Getenv("PI_SAAS_BASE_URL"),
-		SaaSModel:         os.Getenv("PI_SAAS_MODEL"),
-		SaaSAPIKey:        os.Getenv("PI_SAAS_API_KEY"),
+		BindHost:           envStr("PI_PROXY_BIND", "0.0.0.0"),
+		APIPort:            envInt("PI_API_PROXY_PORT", 18080),
+		EgressPort:         envInt("PI_EGRESS_PROXY_PORT", 18888),
+		StrataHost:         envStr("STRATA_HOST", "127.0.0.1"),
+		StrataPort:         envInt("STRATA_PORT", 8080),
+		StrataConcurrency:  envInt("PI_STRATA_CONCURRENCY", 1),
+		ProxyToken:         proxyToken,
+		TrustLoopbackAdmin: trustLoopbackAdmin,
+		Workspace:          os.Getenv("PI_WORKSPACE"),
+		LogDir:             logDir,
+		SessionsDir:        envStr("PI_SESSIONS_DIR", filepath.Join(logDir, "sessions")),
+		MaxLogBytes:        maxBytes,
+		MaxLogFiles:        maxFiles,
+		AllowlistPath:      allowlist,
+		AutoHealEnabled:    envStr("PI_AUTO_HEAL", "true") == "true",
+		HealthIntervalSec:  envInt("PI_HEALTH_INTERVAL_SEC", 10),
+		MaxCommandWorkers:  envInt("PI_MAX_CMD_WORKERS", 4),
+		GHExe:              envStr("GH_EXE", "gh"),
+		ESPProfile:         envStr("ESP_IDF_PROFILE", findDefaultESPProfile()),
+		AWSEmuPort:         envInt("PI_AWS_EMU_PORT", 0),
+		AWSEmuTargetPort:   envInt("PI_AWS_EMU_TARGET_PORT", 9297),
+		AWSEmuCAPath:       os.Getenv("PI_AWS_EMU_CA"),
+		AWSEmuContainer:    os.Getenv("PI_AWS_EMU_CONTAINER"),
+		SaaSConfigPath:     envStr("PI_SAAS_CONFIG", filepath.Join(logDir, "saas-config.json")),
+		SaaSBaseURL:        os.Getenv("PI_SAAS_BASE_URL"),
+		SaaSModel:          os.Getenv("PI_SAAS_MODEL"),
+		SaaSAPIKey:         os.Getenv("PI_SAAS_API_KEY"),
 	})
 
 	c := cfg.Get()
@@ -114,9 +178,6 @@ func runServe() {
 	arenaSvc.SetRunner(runner)
 	lspMgr := lsp.NewManager()
 	mcpMgr := mcp.NewManager(envStr("PI_MCP_CONFIG", filepath.Join(logDir, "mcp-servers.json")))
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	if c.AWSEmuPort > 0 {
 		codeRoot := filepath.Join(filepath.Dir(logDir), ".aws-emulator", "lambda-code")
@@ -153,25 +214,43 @@ func runServe() {
 	})
 	egressHandler := proxy.NewEgressHandler(cfg, egressLog)
 
+	apiSrv := &http.Server{
+		Addr:    fmt.Sprintf("%s:%d", c.BindHost, c.APIPort),
+		Handler: apiHandler,
+	}
+	egressSrv := &http.Server{
+		Addr:    fmt.Sprintf("%s:%d", c.BindHost, c.EgressPort),
+		Handler: egressHandler,
+	}
+
 	go func() {
-		addr := fmt.Sprintf("%s:%d", c.BindHost, c.APIPort)
-		log.Printf("[pi-proxy] API/Control proxy listening on %s -> http://%s:%d (UI: /admin/ui)", addr, c.StrataHost, c.StrataPort)
-		if err := http.ListenAndServe(addr, apiHandler); err != nil {
-			log.Fatalf("api server: %v", err)
+		log.Printf("[pi-proxy] API/Control proxy listening on %s -> http://%s:%d (UI: /admin/ui)", apiSrv.Addr, c.StrataHost, c.StrataPort)
+		if err := apiSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			if fatalOnListenErr {
+				log.Fatalf("api server: %v", err)
+			}
+			log.Printf("[pi-proxy] api server error: %v", err)
 		}
 	}()
 	go func() {
-		addr := fmt.Sprintf("%s:%d", c.BindHost, c.EgressPort)
-		log.Printf("[pi-proxy] Allowlist egress proxy listening on %s", addr)
-		if err := http.ListenAndServe(addr, egressHandler); err != nil {
-			log.Fatalf("egress server: %v", err)
+		log.Printf("[pi-proxy] Allowlist egress proxy listening on %s", egressSrv.Addr)
+		if err := egressSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			if fatalOnListenErr {
+				log.Fatalf("egress server: %v", err)
+			}
+			log.Printf("[pi-proxy] egress server error: %v", err)
 		}
 	}()
 
-	<-ctx.Done()
-	mcpMgr.Shutdown()
-	lspMgr.Shutdown()
-	log.Println("[pi-proxy] shutting down")
+	cleanup := func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = apiSrv.Shutdown(shutCtx)
+		_ = egressSrv.Shutdown(shutCtx)
+		mcpMgr.Shutdown()
+		lspMgr.Shutdown()
+	}
+	return cleanup, nil
 }
 
 func envStr(k, def string) string {

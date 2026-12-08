@@ -16,7 +16,8 @@ type RuntimeConfig struct {
 	StrataHost         string   `json:"strataHost"`
 	StrataPort         int      `json:"strataPort"`
 	StrataConcurrency  int      `json:"strataConcurrency"`
-	ProxyToken         string   `json:"-"`
+	ProxyToken         string            `json:"-"`
+	TrustLoopbackAdmin bool              `json:"-"`
 	Workspace          string            `json:"workspace"`
 	LogDir             string            `json:"logDir"`
 	SessionsDir        string            `json:"sessionsDir"`
@@ -63,6 +64,7 @@ type SaaSPreset struct {
 }
 
 type PatchRequest struct {
+	Workspace         *string            `json:"workspace"`
 	AllowedHosts      *[]string          `json:"allowedHosts"`
 	StrataConcurrency *int               `json:"strataConcurrency"`
 	AutoHealEnabled   *bool              `json:"autoHealEnabled"`
@@ -123,6 +125,9 @@ func (s *Store) Get() RuntimeConfig {
 func (s *Store) Patch(p PatchRequest) RuntimeConfig {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if p.Workspace != nil {
+		s.cfg.Workspace = strings.TrimSpace(*p.Workspace)
+	}
 	if p.AllowedHosts != nil {
 		norm := make([]string, 0, len(*p.AllowedHosts))
 		for _, h := range *p.AllowedHosts {

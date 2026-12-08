@@ -133,16 +133,39 @@ if ($WithAwsEmulator) {
     Write-Host "[pi-sandbox] aws-emulator ready via http://${wslIp}:19297" -ForegroundColor Green
 }
 
-# Start host-side Go proxy (pi-proxy.exe)
-$env:PI_PROXY_TOKEN = $token
-$env:PI_LOG_DIR = $LogsDir
-$env:PI_WORKSPACE = $Workspace
-$env:PI_ALLOWLIST = Join-Path $SandboxDir "allowlist.json"
-$proxyProc = Start-Process -FilePath $proxyExe -PassThru -NoNewWindow
+# Start host-side Go proxy (pi-proxy.exe), or reuse resident proxy on :18080 when already running
+$proxyProc = $null
+$reuseResident = $false
+if (-not $WithAwsEmulator) {
+    try {
+        $probe = [System.Net.Sockets.TcpClient]::new()
+        $ar = $probe.BeginConnect("127.0.0.1", 18080, $null, $null)
+        if ($ar.AsyncWaitHandle.WaitOne(300, $false) -and $probe.Connected) {
+            $reuseResident = $true
+        }
+        $probe.Close()
+    } catch {}
+}
 
-Start-Sleep -Milliseconds 600
-if ($proxyProc.HasExited) {
-    throw "Host proxy failed to start."
+if ($reuseResident) {
+    Write-Host "[pi-sandbox] Reusing resident host proxy on :18080" -ForegroundColor Cyan
+    try {
+        $hdrs = @{ "Content-Type" = "application/json" }
+        if ($token) { $hdrs["Authorization"] = "Bearer $token" }
+        $body = @{ workspace = $Workspace } | ConvertTo-Json -Compress
+        Invoke-RestMethod -Method Patch -Uri "http://127.0.0.1:18080/admin/config" -Headers $hdrs -Body $body -TimeoutSec 2 | Out-Null
+    } catch {}
+} else {
+    $env:PI_PROXY_TOKEN = $token
+    $env:PI_LOG_DIR = $LogsDir
+    $env:PI_WORKSPACE = $Workspace
+    $env:PI_ALLOWLIST = Join-Path $SandboxDir "allowlist.json"
+    $proxyProc = Start-Process -FilePath $proxyExe -PassThru -NoNewWindow
+
+    Start-Sleep -Milliseconds 600
+    if ($proxyProc.HasExited) {
+        throw "Host proxy failed to start."
+    }
 }
 
 Write-Host "[pi-sandbox] Host IP: $wslIp | Logs: $LogsDir" -ForegroundColor Cyan
