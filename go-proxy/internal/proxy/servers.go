@@ -175,6 +175,8 @@ func NewAPIHandler(d ServerDeps) http.Handler {
 			handleMCPServers(d, w, r)
 		case strings.HasPrefix(r.URL.Path, "/admin/mcp/servers/"):
 			handleMCPServerAction(d, w, r)
+		case r.URL.Path == "/mcp":
+			handleMCPList(d, w, r)
 		case strings.HasPrefix(r.URL.Path, "/mcp/"):
 			handleMCPGateway(d, w, r)
 		case r.URL.Path == "/admin/strata/chat":
@@ -392,6 +394,12 @@ func handleESPIDF(d ServerDeps, w http.ResponseWriter, r *http.Request) {
 		if body.TimeoutSec >= 3 && body.TimeoutSec <= 60 {
 			timeout = time.Duration(body.TimeoutSec) * time.Second
 		}
+	case "merge-bin":
+		idfCmd = "idf.py merge-bin"
+		timeout = 60 * time.Second
+	case "size":
+		idfCmd = "idf.py size"
+		timeout = 30 * time.Second
 	default:
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Unsupported action: " + body.Action})
 		return
@@ -923,6 +931,18 @@ func handleMCPServerAction(d ServerDeps, w http.ResponseWriter, r *http.Request)
 		return
 	}
 	http.Error(w, "Not Found", http.StatusNotFound)
+}
+
+func handleMCPList(d ServerDeps, w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if d.MCP == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"servers": []any{}})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"servers": d.MCP.ListEnabled()})
 }
 
 func handleMCPGateway(d ServerDeps, w http.ResponseWriter, r *http.Request) {

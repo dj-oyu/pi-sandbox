@@ -21,11 +21,17 @@ func TestManagerRegistry(t *testing.T) {
 	if len(m.List()) != 1 {
 		t.Fatalf("expected 1 server")
 	}
+	if enabled := m.ListEnabled(); len(enabled) != 1 || enabled[0].Name != "m5stack-flasher" {
+		t.Fatalf("expected 1 enabled public server, got %+v", enabled)
+	}
 	if err := m.SetEnabled("m5stack-flasher", false); err != nil {
 		t.Fatal(err)
 	}
 	if m.List()[0].Enabled {
 		t.Fatal("expected disabled")
+	}
+	if enabled := m.ListEnabled(); len(enabled) != 0 {
+		t.Fatalf("expected 0 enabled servers when disabled, got %+v", enabled)
 	}
 
 	// Reload from persisted json

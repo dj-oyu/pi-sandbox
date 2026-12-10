@@ -33,12 +33,23 @@ type ServerConfig struct {
 }
 
 type ToolInfo struct {
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"inputSchema,omitempty"`
 }
 
 type ServerStatus struct {
 	ServerConfig
+	Running   bool       `json:"running"`
+	Tools     []ToolInfo `json:"tools,omitempty"`
+	LastError string     `json:"lastError,omitempty"`
+}
+
+// PublicServerInfo is the container-safe view returned by GET /mcp
+// (omits host commands, args, env, URLs, and auth headers).
+type PublicServerInfo struct {
+	Name      string     `json:"name"`
+	Transport string     `json:"transport"`
 	Running   bool       `json:"running"`
 	Tools     []ToolInfo `json:"tools,omitempty"`
 	LastError string     `json:"lastError,omitempty"`
@@ -116,6 +127,27 @@ func (m *Manager) List() []ServerStatus {
 			Running:      running,
 			Tools:        m.toolsCache[s.Name],
 			LastError:    m.lastErrors[s.Name],
+		})
+	}
+	return out
+}
+
+func (m *Manager) ListEnabled() []PublicServerInfo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]PublicServerInfo, 0, len(m.servers))
+	for _, s := range m.servers {
+		if !s.Enabled {
+			continue
+		}
+		p := m.procs[s.Name]
+		running := p != nil && !p.closed.Load()
+		out = append(out, PublicServerInfo{
+			Name:      s.Name,
+			Transport: s.Transport,
+			Running:   running,
+			Tools:     m.toolsCache[s.Name],
+			LastError: m.lastErrors[s.Name],
 		})
 	}
 	return out
@@ -317,7 +349,8 @@ func startStdioProc(ctx context.Context, cfg ServerConfig) (*stdioProc, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd.Stderr = io.Discard
+	stderrBuf := &tailBuffer{max: 4096}
+	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
@@ -347,10 +380,35 @@ func startStdioProc(ctx context.Context, cfg ServerConfig) (*stdioProc, error) {
 	})
 	if _, err := p.forward(initCtx, initReq); err != nil {
 		p.close()
+		if se := strings.TrimSpace(stderrBuf.String()); se != "" {
+			return nil, fmt.Errorf("mcp initialize: %w (stderr: %s)", err, se)
+		}
 		return nil, fmt.Errorf("mcp initialize: %w", err)
 	}
 	_ = p.writeLine([]byte(`{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}`))
 	return p, nil
+}
+
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (tb *tailBuffer) Write(p []byte) (int, error) {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	tb.buf.Write(p)
+	if tb.max > 0 && tb.buf.Len() > tb.max {
+		tb.buf.Next(tb.buf.Len() - tb.max)
+	}
+	return len(p), nil
+}
+
+func (tb *tailBuffer) String() string {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	return tb.buf.String()
 }
 
 func (p *stdioProc) close() {

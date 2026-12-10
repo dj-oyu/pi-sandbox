@@ -30,6 +30,12 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-
 # 4. uv
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="/usr/local/bin" sh
 
+# 5. esp-emu (Espressif official ESP32 series emulator)
+RUN curl -fsSL https://raw.githubusercontent.com/espressif/esp-emulator/main/install.sh \
+    | env HOME=/tmp/esp-emu-home sh \
+    && install -m 0755 /tmp/esp-emu-home/.local/bin/esp-emu /usr/local/bin/esp-emu \
+    && rm -rf /tmp/esp-emu-home
+
 # -----------------------------------------------------------------------------
 # Final minimal runtime stage (no apt/dpkg/curl/wget, non-root user)
 # -----------------------------------------------------------------------------
@@ -53,6 +59,7 @@ COPY --from=builder /usr/local/rustup /usr/local/rustup
 COPY --from=builder /usr/local/cargo /usr/local/cargo
 COPY --from=builder /usr/local/bin/uv /usr/local/bin/uv
 COPY --from=builder /usr/local/bin/uvx /usr/local/bin/uvx
+COPY --from=builder /usr/local/bin/esp-emu /usr/local/bin/esp-emu
 
 RUN groupadd -g 1000 agent \
     && useradd -m -u 1000 -g 1000 -s /bin/bash agent \

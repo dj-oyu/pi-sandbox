@@ -9,7 +9,7 @@ const args = process.argv.slice(2);
 const sub = args[0] || "";
 
 if (!sub || sub === "--help" || sub === "-h") {
-  console.log("Usage: idf.py <build|set-target <chip>|qemu|fullclean|--version>");
+  console.log("Usage: idf.py <build|set-target <chip>|qemu|merge-bin|size|fullclean|--version>");
   process.exit(0);
 }
 
@@ -27,8 +27,12 @@ if (sub === "build") {
   body = { action: "set-target", target: args[1] };
 } else if (sub === "qemu") {
   body = { action: "qemu", timeoutSec: 15 };
+} else if (sub === "merge-bin") {
+  body = { action: "merge-bin" };
+} else if (sub === "size") {
+  body = { action: "size" };
 } else {
-  console.error(`idf.py '${args.join(" ")}' is not supported in this sandbox (supported: build, set-target, qemu, fullclean). Physical flashing must be done on the host.`);
+  console.error(`idf.py '${args.join(" ")}' is not supported in this sandbox (supported: build, set-target, qemu, merge-bin, size, fullclean). For physical device operations, use the device-broker MCP tools.`);
   process.exit(1);
 }
 
