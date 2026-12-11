@@ -37,6 +37,7 @@ func TestMCPServer_ToolsListAndAsyncLifecycleWithAutoStartStrata(t *testing.T) {
 
 	var strataUp atomic.Bool
 	var startCalls atomic.Int32
+	releaseStartup := make(chan struct{})
 	releaseTask := make(chan struct{})
 
 	srv := mcpserver.New(mcpserver.Config{
@@ -49,10 +50,17 @@ func TestMCPServer_ToolsListAndAsyncLifecycleWithAutoStartStrata(t *testing.T) {
 			}
 			return []string{"qwen3.8-flash-next-sync-s"}, true
 		},
-		StartStrataFn: func(_ context.Context) error {
+		StartStrataFn: func(ctx context.Context) error {
 			startCalls.Add(1)
-			strataUp.Store(true)
-			return nil
+			select {
+			case <-releaseStartup:
+				strataUp.Store(true)
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(5 * time.Second):
+				return context.DeadlineExceeded
+			}
 		},
 		PrepareWorkspaceFn: func(_ context.Context, jobID string, req mcpserver.RunParams) (string, error) {
 			ws := filepath.Join(tmp, "workspaces", jobID)
@@ -103,9 +111,6 @@ func TestMCPServer_ToolsListAndAsyncLifecycleWithAutoStartStrata(t *testing.T) {
 	if resMap["isError"].(bool) {
 		t.Fatalf("pi_run failed unexpectedly: %+v", resMap)
 	}
-	if startCalls.Load() != 1 {
-		t.Fatalf("expected StartStrataFn called once, got %d", startCalls.Load())
-	}
 	text := resMap["content"].([]any)[0].(map[string]any)["text"].(string)
 	var jobInfo struct {
 		JobID string `json:"job_id"`
@@ -114,6 +119,10 @@ func TestMCPServer_ToolsListAndAsyncLifecycleWithAutoStartStrata(t *testing.T) {
 	if jobInfo.JobID == "" {
 		t.Fatalf("missing job_id in %q", text)
 	}
+	if strataUp.Load() {
+		t.Fatal("pi_run waited for Sync-Strata to finish starting")
+	}
+	close(releaseStartup)
 
 	// 4. Release task and call pi_job_wait -> returns completed + DONE.json targetMet=true
 	close(releaseTask)
@@ -127,6 +136,9 @@ func TestMCPServer_ToolsListAndAsyncLifecycleWithAutoStartStrata(t *testing.T) {
 	waitText := waitResp["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
 	if !strings.Contains(waitText, `"completed"`) || !strings.Contains(waitText, `"targetMet": true`) {
 		t.Fatalf("expected completed job with targetMet=true, got:\n%s", waitText)
+	}
+	if startCalls.Load() != 1 {
+		t.Fatalf("expected StartStrataFn called once, got %d", startCalls.Load())
 	}
 
 	// 5. pi_status shows Sync-Strata online

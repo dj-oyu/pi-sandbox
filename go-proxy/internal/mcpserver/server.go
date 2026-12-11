@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ type Config struct {
 	AllowedLocalRoot string
 	WorkspacesDir    string
 	ProxyToken       string
+	SyncLauncher     string
 
 	// Injectable hooks for tests (nil uses real host commands)
 	CheckStrataFn      func(ctx context.Context) ([]string, bool)
@@ -144,10 +146,11 @@ func (j *jobEntry) finish(status JobStatus, commitSHA string, verifierTampered b
 }
 
 type Server struct {
-	cfg     Config
-	mu      sync.RWMutex
-	jobs    map[string]*jobEntry
-	nextJob atomic.Uint64
+	cfg           Config
+	mu            sync.RWMutex
+	jobs          map[string]*jobEntry
+	nextJob       atomic.Uint64
+	strataStartup chan struct{}
 }
 
 func New(cfg Config) *Server {
@@ -158,8 +161,9 @@ func New(cfg Config) *Server {
 		cfg.WorkspacesDir = filepath.Join(cfg.SandboxDir, "workspaces")
 	}
 	return &Server{
-		cfg:  cfg,
-		jobs: make(map[string]*jobEntry),
+		cfg:           cfg,
+		jobs:          make(map[string]*jobEntry),
+		strataStartup: make(chan struct{}, 1),
 	}
 }
 
@@ -376,11 +380,6 @@ func (s *Server) startJob(ctx context.Context, p RunParams) (JobSnapshot, error)
 		}
 	}
 
-	// Ensure Sync-Strata is running; auto-start with `sync up --api-only` if down.
-	if err := s.ensureStrataReady(ctx); err != nil {
-		return JobSnapshot{}, err
-	}
-
 	jobID := fmt.Sprintf("pi-%s-%d", time.Now().Format("20060102-150405"), s.nextJob.Add(1))
 	ws, err := s.prepareWorkspace(ctx, jobID, p)
 	if err != nil {
@@ -419,7 +418,10 @@ func (s *Server) startJob(ctx context.Context, p RunParams) (JobSnapshot, error)
 
 	go func() {
 		defer cancel()
-		err := s.runTask(jobCtx, ws, refsDir, p, entry.logs)
+		err := s.ensureStrataReady(jobCtx, entry.logs)
+		if err == nil {
+			err = s.runTask(jobCtx, ws, refsDir, p, entry.logs)
+		}
 		sha := gitHeadSHA(ws)
 		tampered := initialVerifierHash != "" && fileSHA256(filepath.Join(ws, ".pi", "verifier.json")) != initialVerifierHash
 		if err != nil {
@@ -481,28 +483,49 @@ func (s *Server) checkStrata(ctx context.Context) ([]string, bool) {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&payload)
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, false
+	}
 	var models []string
 	for _, m := range payload.Data {
 		if m.ID != "" {
 			models = append(models, m.ID)
 		}
 	}
-	return models, true
+	return models, len(models) > 0
 }
 
-func (s *Server) ensureStrataReady(ctx context.Context) error {
+func (s *Server) ensureStrataReady(ctx context.Context, logOut io.Writer) error {
 	if _, ok := s.checkStrata(ctx); ok {
 		return nil
 	}
+	_, _ = io.WriteString(logOut, "Waiting for Sync-Strata startup\n")
+	select {
+	case s.strataStartup <- struct{}{}:
+		defer func() { <-s.strataStartup }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if _, ok := s.checkStrata(ctx); ok {
+		return nil
+	}
+	startCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
 	if s.cfg.StartStrataFn != nil {
-		if err := s.cfg.StartStrataFn(ctx); err != nil {
+		if err := s.cfg.StartStrataFn(startCtx); err != nil {
 			return fmt.Errorf("auto-start Sync-Strata failed: %w", err)
 		}
 	} else {
-		cmd := exec.CommandContext(ctx, "sync", "up", "--api-only")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return fmt.Errorf("sync up --api-only failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		cmd, err := s.strataStartCommand(startCtx)
+		if err != nil {
+			return err
+		}
+		cmd.Stdout, cmd.Stderr = logOut, logOut
+		if err := cmd.Run(); err != nil {
+			if startCtx.Err() != nil {
+				return fmt.Errorf("Sync-Strata startup: %w", startCtx.Err())
+			}
+			return fmt.Errorf("sync up --api-only failed: %w", err)
 		}
 	}
 	deadline := time.Now().Add(60 * time.Second)
@@ -517,6 +540,51 @@ func (s *Server) ensureStrataReady(ctx context.Context) error {
 		}
 	}
 	return errors.New("Sync-Strata did not become ready within 60s after sync up --api-only")
+}
+
+func (s *Server) strataStartCommand(ctx context.Context) (*exec.Cmd, error) {
+	launcher := s.cfg.SyncLauncher
+	if launcher == "" && runtime.GOOS == "windows" {
+		// The gateway process may have started before the launcher was added to PATH.
+		for _, candidate := range []string{
+			"sync.cmd", "sync.exe",
+			filepath.Join(filepath.Dir(s.cfg.SandboxDir), "sync-strata", "app", "launcher", "sync.cmd"),
+		} {
+			if path, err := exec.LookPath(candidate); err == nil {
+				launcher = path
+				break
+			}
+		}
+		if launcher == "" {
+			return nil, errors.New("Sync-Strata launcher not found; set PI_SYNC_LAUNCHER to its full path")
+		}
+	}
+	if launcher == "" {
+		launcher = "sync"
+	}
+	env := os.Environ()
+	if os.Getenv("SYNC_HOME") == "" && s.cfg.WorkspacesDir != "" {
+		// Keep writable engine state separate from the desktop profile when provisioned.
+		stateDir := filepath.Join(s.cfg.WorkspacesDir, ".sync-strata")
+		if info, err := os.Stat(filepath.Join(stateDir, "settings.json")); err == nil && !info.IsDir() {
+			tempDir := filepath.Join(stateDir, "tmp")
+			if err := os.MkdirAll(tempDir, 0o700); err != nil {
+				return nil, fmt.Errorf("prepare Sync-Strata temporary directory: %w", err)
+			}
+			// Python checks TMPDIR before the desktop account's temporary directory.
+			env = append(env, "SYNC_HOME="+stateDir, "TMPDIR="+tempDir)
+		}
+	}
+	if ext := filepath.Ext(launcher); runtime.GOOS == "windows" &&
+		(strings.EqualFold(ext, ".cmd") || strings.EqualFold(ext, ".bat")) {
+		cmd := exec.CommandContext(ctx, "pwsh", "-NoProfile", "-NonInteractive", "-Command",
+			"& $env:PI_SYNC_LAUNCHER up --api-only; exit $LASTEXITCODE")
+		cmd.Env = append(env, "PI_SYNC_LAUNCHER="+launcher)
+		return cmd, nil
+	}
+	cmd := exec.CommandContext(ctx, launcher, "up", "--api-only")
+	cmd.Env = env
+	return cmd, nil
 }
 
 func (s *Server) prepareWorkspace(ctx context.Context, jobID string, p RunParams) (string, error) {
@@ -603,12 +671,21 @@ func (s *Server) runTask(ctx context.Context, workspace, refsDir string, p RunPa
 		return err
 	}
 	defer func() { _ = os.Remove(promptFile) }()
+	modelsFile, err := os.CreateTemp(s.cfg.WorkspacesDir, filepath.Base(workspace)+".models-*.json")
+	if err != nil {
+		return fmt.Errorf("create job models file: %w", err)
+	}
+	defer func() { _ = os.Remove(modelsFile.Name()) }()
+	if err := modelsFile.Close(); err != nil {
+		return fmt.Errorf("close job models file: %w", err)
+	}
 
 	script := filepath.Join(s.cfg.SandboxDir, "run-pi.ps1")
 	args := []string{
 		"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
 		"-Workspace", workspace,
 		"-PromptFile", promptFile,
+		"-RuntimeModelsPath", modelsFile.Name(),
 		"-NonInteractive",
 		"-GitHubToken", "", // Never pass GITHUB_TOKEN into the container!
 	}

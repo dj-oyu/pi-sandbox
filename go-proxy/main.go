@@ -75,6 +75,7 @@ func runMCPServer() {
 		AllowedLocalRoot: os.Getenv("PI_ALLOWED_LOCAL_ROOT"),
 		WorkspacesDir:    envStr("PI_WORKSPACES_DIR", filepath.Join(baseDir, "workspaces")),
 		ProxyToken:       proxyToken,
+		SyncLauncher:     os.Getenv("PI_SYNC_LAUNCHER"),
 	})
 	if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil {
 		log.Fatalf("mcp-server error: %v", err)

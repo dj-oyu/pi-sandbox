@@ -24,6 +24,9 @@ param(
     [string]$PromptFile = "",
 
     [Parameter(Mandatory = $false)]
+    [string]$RuntimeModelsPath = "",
+
+    [Parameter(Mandatory = $false)]
     [switch]$NonInteractive,
 
     [Parameter(Mandatory = $false)]
@@ -86,11 +89,12 @@ if ($Model -eq "auto") {
     }
 }
 
-# Generate per-session token (or reuse preset PI_PROXY_TOKEN) and runtime models.json
+# Use the same ports as the resident proxy, including non-default MCP deployments.
+$apiPort = if ($env:PI_API_PROXY_PORT) { [int]$env:PI_API_PROXY_PORT } else { 18080 }
+$egressPort = if ($env:PI_EGRESS_PROXY_PORT) { [int]$env:PI_EGRESS_PROXY_PORT } else { 18888 }
+
+# Generate per-session token (or reuse preset PI_PROXY_TOKEN)
 $token = if ($env:PI_PROXY_TOKEN) { $env:PI_PROXY_TOKEN } else { [Convert]::ToBase64String((1..24 | ForEach-Object { Get-Random -Maximum 256 })) }
-$runtimeModels = Join-Path $SandboxDir ".runtime-models.json"
-(Get-Content (Join-Path $SandboxDir "models.json") -Raw).Replace("__WSL_HOST_IP__", $wslIp).Replace("__STRATA_MODEL_ID__", $Model) |
-    Set-Content -Path $runtimeModels -Encoding UTF8
 
 # Optional AWS Official Emulator sidecar container
 $awsEmuContainerName = $null
@@ -133,13 +137,13 @@ if ($WithAwsEmulator) {
     Write-Host "[pi-sandbox] aws-emulator ready via http://${wslIp}:19297" -ForegroundColor Green
 }
 
-# Start host-side Go proxy (pi-proxy.exe), or reuse resident proxy on :18080 when already running
+# Start the host-side proxy or reuse a resident proxy on the configured port.
 $proxyProc = $null
 $reuseResident = $false
 if (-not $WithAwsEmulator) {
     try {
         $probe = [System.Net.Sockets.TcpClient]::new()
-        $ar = $probe.BeginConnect("127.0.0.1", 18080, $null, $null)
+        $ar = $probe.BeginConnect("127.0.0.1", $apiPort, $null, $null)
         if ($ar.AsyncWaitHandle.WaitOne(300, $false) -and $probe.Connected) {
             $reuseResident = $true
         }
@@ -148,12 +152,12 @@ if (-not $WithAwsEmulator) {
 }
 
 if ($reuseResident) {
-    Write-Host "[pi-sandbox] Reusing resident host proxy on :18080" -ForegroundColor Cyan
+    Write-Host "[pi-sandbox] Reusing resident host proxy on port $apiPort" -ForegroundColor Cyan
     try {
         $hdrs = @{ "Content-Type" = "application/json" }
         if ($token) { $hdrs["Authorization"] = "Bearer $token" }
         $body = @{ workspace = $Workspace } | ConvertTo-Json -Compress
-        Invoke-RestMethod -Method Patch -Uri "http://127.0.0.1:18080/admin/config" -Headers $hdrs -Body $body -TimeoutSec 2 | Out-Null
+        Invoke-RestMethod -Method Patch -Uri "http://127.0.0.1:$apiPort/admin/config" -Headers $hdrs -Body $body -TimeoutSec 2 | Out-Null
     } catch {}
 } else {
     $env:PI_PROXY_TOKEN = $token
@@ -169,11 +173,21 @@ if ($reuseResident) {
 }
 
 Write-Host "[pi-sandbox] Host IP: $wslIp | Logs: $LogsDir" -ForegroundColor Cyan
-Write-Host "[pi-sandbox] Control UI: http://127.0.0.1:18080/admin/ui/?token=$([uri]::EscapeDataString($token))" -ForegroundColor Green
+if (-not ($Prompt -or $PromptFile -or $NonInteractive)) {
+    Write-Host "[pi-sandbox] Control UI: http://127.0.0.1:$apiPort/admin/ui/?token=$([uri]::EscapeDataString($token))" -ForegroundColor Green
+}
 Write-Host "[pi-sandbox] Workspace: $Workspace -> /workspace (rw)" -ForegroundColor Cyan
 Write-Host "[pi-sandbox] Refs:      $RefsDir -> /refs (ro)" -ForegroundColor Cyan
 
+$temporaryModels = $null
 try {
+    if (-not $RuntimeModelsPath) {
+        $temporaryModels = New-TemporaryFile
+        $RuntimeModelsPath = $temporaryModels.FullName
+    }
+    (Get-Content (Join-Path $SandboxDir "models.json") -Raw).Replace("__WSL_HOST_IP__:18080", "${wslIp}:$apiPort").Replace("__STRATA_MODEL_ID__", $Model) |
+        Set-Content -LiteralPath $RuntimeModelsPath -Encoding UTF8
+
     if ($PromptFile) {
         if (-not (Test-Path $PromptFile)) {
             throw "PromptFile not found: $PromptFile"
@@ -182,7 +196,7 @@ try {
     }
 
     $isBatch = [bool]$Prompt -or $NonInteractive
-    $proxyUrl = "http://${wslIp}:18888"
+    $proxyUrl = "http://${wslIp}:$egressPort"
     $wslcArgs = @("run", "--rm")
     if (-not $isBatch) {
         $wslcArgs += "-it"
@@ -192,7 +206,7 @@ try {
         "-u", "agent",
         "-w", "/workspace",
         "-e", "STRATA_PROXY_TOKEN=$token",
-        "-e", "PI_PROXY_URL=http://${wslIp}:18080",
+        "-e", "PI_PROXY_URL=http://${wslIp}:$apiPort",
         "-e", "HTTP_PROXY=$proxyUrl",
         "-e", "HTTPS_PROXY=$proxyUrl",
         "-e", "http_proxy=$proxyUrl",
@@ -202,7 +216,7 @@ try {
         "-v", "${Workspace}:/workspace:rw",
         "-v", "${RefsDir}:/refs:ro",
         "-v", "${SessionsDir}:/home/agent/.pi/agent/sessions:rw",
-        "-v", "${runtimeModels}:/home/agent/.pi/agent/models.json:ro",
+        "-v", "${RuntimeModelsPath}:/home/agent/.pi/agent/models.json:ro",
         "-v", "$(Join-Path $PiConfigDir 'APPEND_SYSTEM.md'):/home/agent/.pi/agent/APPEND_SYSTEM.md:ro",
         "-v", "$(Join-Path $PiConfigDir 'extensions'):/home/agent/.pi/agent/extensions:ro",
         "-v", "$(Join-Path $PiConfigDir 'skills'):/home/agent/.pi/agent/skills:ro",
@@ -249,6 +263,9 @@ try {
     }
 
     & wslc @runArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "pi-sandbox exited with code $LASTEXITCODE"
+    }
 
     if ($isBatch) {
         $doneFile = Join-Path $Workspace ".pi\DONE.json"
@@ -265,6 +282,9 @@ try {
                 "Target score is not met yet. Continue using tools, finish all remaining deliverables (tests, E2E, README, git commit), and run verify_metrics until TARGET MET."
             )
             & wslc @contArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "pi-sandbox continuation exited with code $LASTEXITCODE"
+            }
         }
     }
 
@@ -289,6 +309,9 @@ try {
     }
 }
 finally {
+    if ($temporaryModels) {
+        Remove-Item -LiteralPath $temporaryModels.FullName -ErrorAction SilentlyContinue
+    }
     if ($proxyProc -and -not $proxyProc.HasExited) {
         Stop-Process -Id $proxyProc.Id -Force -ErrorAction SilentlyContinue
         Write-Host "[pi-sandbox] Host proxy stopped." -ForegroundColor Yellow

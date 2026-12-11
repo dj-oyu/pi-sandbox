@@ -51,7 +51,7 @@
 | `-RefsDir` | `<sbox>\refs` | `/refs` に ro マウント |
 | `-GitHubToken` | `$env:GITHUB_TOKEN` | コンテナに `GITHUB_TOKEN` / `GH_TOKEN` として渡す（`/gh-ci` はホスト側 `gh` が使うので、push は基本ホストで） |
 | `-Image` | `pi-sandbox:latest` | ラッパーが上書き可（web / aws） |
-| `-Model` | `auto` | :8080 の `/v1/models` 先頭 → 取れなければ `qwen3.8-flash-next-sync-s` をフォールバック（[run-pi.ps1](./run-pi.ps1#L76-L87)）。`.runtime-models.json` に `_strataCompat_` の preset も同居し、`--provider sync-strata --model auto` で list 選択になる |
+| `-Model` | `auto` | :8080 の `/v1/models` の先頭を使う。取得できないときは `qwen3.8-flash-next-sync-s` を使う |
 | `-ShmSize` | web ラッパーのみ `512m` | Chromium 用共有メモリ |
 | `-Prompt` / `-PromptFile` | – | プロンプト与時は `-p`（非対話）。**与えない時だけ TUI 対話モード** |
 | `-NonInteractive` | off | バッチ自動継続の判定を有効化（下記） |
@@ -106,7 +106,7 @@
 
 `PI_PROXY_URL=http://<wslIp>:18080`, `STRATA_PROXY_TOKEN`, `HTTP(S)_PROXY`/`NO_PROXY`, `GITHUB_TOKEN`/`GH_TOKEN`, AWS モード時は `AWS_ACCESS_KEY_ID=test`・`AWS_SECRET_ACCESS_KEY=test`・`AWS_DEFAULT_REGION=us-east-1`・`AWS_ENDPOINT_URL=http://host:19297`（＋サービス別 `AWS_ENDPOINT_URL_*`）と `AWS_CA_BUNDLE`。Dream 系: `-EnableDream` で `PI_DREAM=1` と `PI_DREAM_RUN_ID`、統合ラウンドでは `PI_DREAM=0`／評価時に `0` に切替。
 
-pi 自身のモデル解決は `.runtime-models.json` を `~/.pi/agent/models.json` に ro マウントして行う（provider 名 `sync-strata`、`--provider sync-strata --model auto` でプロバイダ内 list を選べる）。provider の `apiKey` 欄は env 参照の文字列 `STRATA_PROXY_TOKEN` で、run が注入した同名 env がそのまま認証に効く想定。うまく通らない時は `PI_PROXY_TOKEN` を先に固定して（§5）から `curl` 代わりの node fetch で `Authorization: Bearer <同じ値>` を試すこと（audit ログにはヘッダ本文が残らない）。
+pi は起動ごとに生成したモデル設定を `~/.pi/agent/models.json` に読み取り専用でマウントする。プロバイダー名は `sync-strata`。認証には環境変数 `STRATA_PROXY_TOKEN` を使う。常駐プロキシを再利用する場合は、起動側とプロキシで同じ `PI_PROXY_TOKEN` を設定する。
 
 ---
 
@@ -234,7 +234,9 @@ node .\eval-dream.mjs [--run <runId>] [--workspace <path>] [--no-judge] [--strat
 ## 14. Sync-Strata との接続で覚えておくこと
 
 - エンジンは既定で**直列1**。`PI_STRATA_CONCURRENCY` を上げるより subagent を chain にした方が実測は安定していた（Final Boss でも直列前提で回していた）。
-- `-Model auto` はエンジン起動後に解決する。モデルID固定なら `.runtime-models.json` を触らず `-Model <id>` で渡す方が速い。
+- MCP の `pi_run` はジョブ ID を返した後、必要に応じて Sync-Strata を起動する。起動中のログは `pi_job_status` で確認できる。Windows では PATH と pi-sandbox の隣の `sync-strata` を探す。別の場所にインストールした場合は `PI_SYNC_LAUNCHER` にランチャーの絶対パスを指定する。
+- デスクトップの実行状態に書き込めない場合は、ジョブの親ディレクトリ（`PI_WORKSPACES_DIR`、既定は `workspaces`）の `.sync-strata/settings.json` に `models_dir` を設定する。モデル本体を共用し、MCP の起動記録は `.sync-strata` に保存する。`SYNC_HOME` が指定されている場合はそちらを使う。
+- `-Model auto` はエンジン起動後に解決する。モデル ID が分かっている場合は `-Model <id>` で指定できる。
 - dsh（会話 UI）は `sync up` が起こし、URL は `sync gui-url`。`--api-only` / `--no-gui` で分離できる。`sync chat --preset speed|quality`、`sync doctor [--ssd]`、`sync down --engine|--dsh` も使える。
 
 ---
@@ -249,7 +251,7 @@ node .\eval-dream.mjs [--run <runId>] [--workspace <path>] [--no-judge] [--strat
 | CI ジョブログが読めない | GitHub のログ保持切れ（HTTP 410）。run の再実行かアーティファクトを見る |
 | バッチが終わらない | verify が通らず自動継続中（最大2ラウンド）。`.pi/verifier.json` の check を絞る／targetScore を下げる |
 | 会話が見えない | `/admin/pi/sessions` → `?id=`、または `logs\sessions\--workspace--\*.jsonl` を直接 |
-| WSL IP が変わった | run が毎回 vEthernet(WSL) を検出して `.runtime-models.json` を作り直すので放置で OK |
+| WSL IP が変わった | run が vEthernet(WSL) を検出して起動ごとのモデル設定に反映する |
 | コミットが docs-only で増える | boss-reflect の召回クローズ挙動。止めるなら `.pi/BOSS_MODE` を削除 |
 
 ## 16. 履歴を自分で掘る
