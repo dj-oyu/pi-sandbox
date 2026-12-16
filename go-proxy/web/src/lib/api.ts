@@ -57,3 +57,10 @@ export function shortTime(ts?: string): string {
   if (Number.isNaN(d.getTime())) return ts;
   return d.toTimeString().slice(0, 8);
 }
+export interface PiJob {
+  id: string;
+  profile: string;
+  status: 'queued' | 'running' | 'cancelling' | 'completed' | 'failed' | 'cancelled';
+  queuedAt: string;
+  startedAt?: string;
+}

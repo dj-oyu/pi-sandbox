@@ -29,3 +29,6 @@ Thumbs.db
 *~
 .vscode/
 .idea/
+
+# Per-job runtime folders
+workspaces/

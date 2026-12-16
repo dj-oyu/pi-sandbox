@@ -62,20 +62,20 @@ func runMCPServer() {
 	if proxyToken == "" {
 		proxyToken = generateToken()
 	}
-	cleanup, err := startProxyRuntime(ctx, baseDir, proxyToken, true, false)
-	if err != nil {
-		log.Printf("[pi-proxy] warning: resident proxy startup failed: %v", err)
-	} else {
-		defer cleanup()
-	}
-
 	srv := mcpserver.New(mcpserver.Config{
 		SandboxDir:       baseDir,
 		StrataURL:        fmt.Sprintf("http://%s:%d", strataHost, strataPort),
 		AllowedLocalRoot: os.Getenv("PI_ALLOWED_LOCAL_ROOT"),
 		WorkspacesDir:    envStr("PI_WORKSPACES_DIR", filepath.Join(baseDir, "workspaces")),
 		ProxyToken:       proxyToken,
+		SyncLauncher:     os.Getenv("PI_SYNC_LAUNCHER"),
 	})
+	cleanup, err := startProxyRuntime(ctx, baseDir, proxyToken, true, false, srv)
+	if err != nil {
+		log.Printf("[pi-proxy] warning: resident proxy startup failed: %v", err)
+	} else {
+		defer cleanup()
+	}
 	if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil {
 		log.Fatalf("mcp-server error: %v", err)
 	}
@@ -101,7 +101,7 @@ func runServe() {
 	defer stop()
 
 	trustLoopback := envStr("PI_ADMIN_TRUST_LOOPBACK", "false") == "true"
-	cleanup, err := startProxyRuntime(ctx, baseDir, os.Getenv("PI_PROXY_TOKEN"), trustLoopback, true)
+	cleanup, err := startProxyRuntime(ctx, baseDir, os.Getenv("PI_PROXY_TOKEN"), trustLoopback, true, nil)
 	if err != nil {
 		log.Fatalf("proxy startup: %v", err)
 	}
@@ -111,7 +111,7 @@ func runServe() {
 	log.Println("[pi-proxy] shutting down")
 }
 
-func startProxyRuntime(ctx context.Context, baseDir, proxyToken string, trustLoopbackAdmin, fatalOnListenErr bool) (func(), error) {
+func startProxyRuntime(ctx context.Context, baseDir, proxyToken string, trustLoopbackAdmin, fatalOnListenErr bool, piServer *mcpserver.Server) (func(), error) {
 	logDir := envStr("PI_LOG_DIR", filepath.Join(baseDir, "logs"))
 	allowlist := envStr("PI_ALLOWLIST", filepath.Join(baseDir, "allowlist.json"))
 
@@ -163,6 +163,9 @@ func startProxyRuntime(ctx context.Context, baseDir, proxyToken string, trustLoo
 
 	c := cfg.Get()
 	hub := events.NewHub()
+	if piServer != nil {
+		piServer.SetOnJobsChanged(func() { hub.Publish("pi_jobs", nil) })
+	}
 	apiLog.SetOnWrite(func(rec map[string]any) { hub.Publish("log", map[string]any{"stream": "api-audit", "record": rec}) })
 	egressLog.SetOnWrite(func(rec map[string]any) { hub.Publish("log", map[string]any{"stream": "egress", "record": rec}) })
 	ctrlLog.SetOnWrite(func(rec map[string]any) { hub.Publish("log", map[string]any{"stream": "control", "record": rec}) })
@@ -211,6 +214,7 @@ func startProxyRuntime(ctx context.Context, baseDir, proxyToken string, trustLoo
 	apiHandler := proxy.NewAPIHandler(proxy.ServerDeps{
 		Cfg: cfg, APILog: apiLog, EgressLog: egressLog, CtrlLog: ctrlLog,
 		Runner: runner, Monitor: monitor, Arena: arenaSvc, Hub: hub, LSP: lspMgr, MCP: mcpMgr, StrataQueue: strataQueue,
+		PiServer: piServer,
 	})
 	egressHandler := proxy.NewEgressHandler(cfg, egressLog)
 

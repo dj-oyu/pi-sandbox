@@ -24,6 +24,16 @@ param(
     [string]$PromptFile = "",
 
     [Parameter(Mandatory = $false)]
+    [string]$RuntimeModelsPath = "",
+
+    [string]$ContainerName = "",
+
+    [string]$CancelFile = "",
+
+    [ValidateSet("default", "aws-emulator")]
+    [string]$JobProfile = "default",
+
+    [Parameter(Mandatory = $false)]
     [switch]$NonInteractive,
 
     [Parameter(Mandatory = $false)]
@@ -40,6 +50,28 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($JobProfile -eq "aws-emulator" -and ($ContainerName -notmatch '^pi-[A-Za-z0-9-]{1,56}$' -or -not $RuntimeModelsPath -or $WithAwsEmulator)) {
+    throw "The aws-emulator job profile requires an MCP container name and runtime directory."
+}
+function Stop-IfCancelled {
+    if ($CancelFile -and (Test-Path -LiteralPath $CancelFile)) { exit 130 }
+}
+function Stop-JobEmulator([string]$Name) {
+    $reported = $false
+    while ($true) {
+        & wslc container stop --time 5 $Name *> $null
+        $list = & wslc container ls --quiet --filter "name=^$Name$" 2>$null
+        if ($LASTEXITCODE -eq 0 -and -not $list) {
+            Write-Host "[pi-sandbox] AWS Emulator stopped: $Name" -ForegroundColor Yellow
+            return
+        }
+        if (-not $reported) {
+            Write-Host "[pi-sandbox] Waiting for AWS Emulator shutdown: $Name" -ForegroundColor Yellow
+            $reported = $true
+        }
+        Start-Sleep -Seconds 1
+    }
+}
 $SandboxDir = $PSScriptRoot
 if (-not $RefsDir) {
     $RefsDir = Join-Path $SandboxDir "refs"
@@ -86,11 +118,12 @@ if ($Model -eq "auto") {
     }
 }
 
-# Generate per-session token (or reuse preset PI_PROXY_TOKEN) and runtime models.json
+# Use the same ports as the resident proxy, including non-default MCP deployments.
+$apiPort = if ($env:PI_API_PROXY_PORT) { [int]$env:PI_API_PROXY_PORT } else { 18080 }
+$egressPort = if ($env:PI_EGRESS_PROXY_PORT) { [int]$env:PI_EGRESS_PROXY_PORT } else { 18888 }
+
+# Generate per-session token (or reuse preset PI_PROXY_TOKEN)
 $token = if ($env:PI_PROXY_TOKEN) { $env:PI_PROXY_TOKEN } else { [Convert]::ToBase64String((1..24 | ForEach-Object { Get-Random -Maximum 256 })) }
-$runtimeModels = Join-Path $SandboxDir ".runtime-models.json"
-(Get-Content (Join-Path $SandboxDir "models.json") -Raw).Replace("__WSL_HOST_IP__", $wslIp).Replace("__STRATA_MODEL_ID__", $Model) |
-    Set-Content -Path $runtimeModels -Encoding UTF8
 
 # Optional AWS Official Emulator sidecar container
 $awsEmuContainerName = $null
@@ -133,13 +166,13 @@ if ($WithAwsEmulator) {
     Write-Host "[pi-sandbox] aws-emulator ready via http://${wslIp}:19297" -ForegroundColor Green
 }
 
-# Start host-side Go proxy (pi-proxy.exe), or reuse resident proxy on :18080 when already running
+# Start the host-side proxy or reuse a resident proxy on the configured port.
 $proxyProc = $null
 $reuseResident = $false
 if (-not $WithAwsEmulator) {
     try {
         $probe = [System.Net.Sockets.TcpClient]::new()
-        $ar = $probe.BeginConnect("127.0.0.1", 18080, $null, $null)
+        $ar = $probe.BeginConnect("127.0.0.1", $apiPort, $null, $null)
         if ($ar.AsyncWaitHandle.WaitOne(300, $false) -and $probe.Connected) {
             $reuseResident = $true
         }
@@ -148,12 +181,12 @@ if (-not $WithAwsEmulator) {
 }
 
 if ($reuseResident) {
-    Write-Host "[pi-sandbox] Reusing resident host proxy on :18080" -ForegroundColor Cyan
+    Write-Host "[pi-sandbox] Reusing resident host proxy on port $apiPort" -ForegroundColor Cyan
     try {
         $hdrs = @{ "Content-Type" = "application/json" }
         if ($token) { $hdrs["Authorization"] = "Bearer $token" }
         $body = @{ workspace = $Workspace } | ConvertTo-Json -Compress
-        Invoke-RestMethod -Method Patch -Uri "http://127.0.0.1:18080/admin/config" -Headers $hdrs -Body $body -TimeoutSec 2 | Out-Null
+        Invoke-RestMethod -Method Patch -Uri "http://127.0.0.1:$apiPort/admin/config" -Headers $hdrs -Body $body -TimeoutSec 2 | Out-Null
     } catch {}
 } else {
     $env:PI_PROXY_TOKEN = $token
@@ -169,11 +202,25 @@ if ($reuseResident) {
 }
 
 Write-Host "[pi-sandbox] Host IP: $wslIp | Logs: $LogsDir" -ForegroundColor Cyan
-Write-Host "[pi-sandbox] Control UI: http://127.0.0.1:18080/admin/ui/?token=$([uri]::EscapeDataString($token))" -ForegroundColor Green
+if (-not ($Prompt -or $PromptFile -or $NonInteractive)) {
+    Write-Host "[pi-sandbox] Control UI: http://127.0.0.1:$apiPort/admin/ui/?token=$([uri]::EscapeDataString($token))" -ForegroundColor Green
+}
 Write-Host "[pi-sandbox] Workspace: $Workspace -> /workspace (rw)" -ForegroundColor Cyan
 Write-Host "[pi-sandbox] Refs:      $RefsDir -> /refs (ro)" -ForegroundColor Cyan
 
+$temporaryModels = $null
+$jobEmuName = $null
+$jobEmuState = $null
+$jobEmuRoot = $null
 try {
+    Stop-IfCancelled
+    if (-not $RuntimeModelsPath) {
+        $temporaryModels = New-TemporaryFile
+        $RuntimeModelsPath = $temporaryModels.FullName
+    }
+    (Get-Content (Join-Path $SandboxDir "models.json") -Raw).Replace("__WSL_HOST_IP__:18080", "${wslIp}:$apiPort").Replace("__STRATA_MODEL_ID__", $Model) |
+        Set-Content -LiteralPath $RuntimeModelsPath -Encoding UTF8
+
     if ($PromptFile) {
         if (-not (Test-Path $PromptFile)) {
             throw "PromptFile not found: $PromptFile"
@@ -181,9 +228,72 @@ try {
         $Prompt = Get-Content -Path $PromptFile -Raw -Encoding UTF8
     }
 
+    $jobEmuArgs = @()
+    if ($JobProfile -eq "aws-emulator") {
+        Stop-IfCancelled
+        $portProbe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $portProbe.Start()
+        try { $jobEmuPort = $portProbe.LocalEndpoint.Port }
+        finally { $portProbe.Stop() }
+
+        $jobEmuRoot = (Resolve-Path -LiteralPath (Split-Path -Parent $RuntimeModelsPath)).Path
+        $statePath = Join-Path $jobEmuRoot "$ContainerName.aws-emulator"
+        $jobEmuState = (New-Item -ItemType Directory -Path $statePath).FullName
+        $statePortDir = (New-Item -ItemType Directory -Path (Join-Path $jobEmuState "$jobEmuPort")).FullName
+        $containerState = "/home/emulator/.aws/emulator/$jobEmuPort"
+        $endpoint = "https://127.0.0.1:$jobEmuPort"
+        $caPem = Join-Path $statePortDir "ca.pem"
+        $name = "$ContainerName-aws"
+        Write-Host "[pi-sandbox] Starting AWS Emulator: $name ($endpoint, telemetry off)"
+        $jobEmuName = $name
+        & wslc run -d --rm --cap-drop=ALL --name $jobEmuName -m 512M `
+            -p "127.0.0.1:${jobEmuPort}:$jobEmuPort" `
+            aws-emulator:latest -b 0.0.0.0 -p $jobEmuPort -a on -t off | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Unable to start the job AWS Emulator (wslc exit $LASTEXITCODE)." }
+
+        $ready = $false
+        $deadline = [DateTime]::UtcNow.AddSeconds(45)
+        while ([DateTime]::UtcNow -lt $deadline) {
+            Stop-IfCancelled
+            if (-not (Test-Path -LiteralPath $caPem)) {
+                # Keep the emulator's writable state on Linux, where it can set file permissions.
+                & wslc cp "${jobEmuName}:$containerState/ca.pem" $statePortDir *> $null
+            }
+            if (Test-Path -LiteralPath $caPem) {
+                & curl.exe --silent --fail --noproxy "*" --max-time 2 --cacert $caPem "$endpoint/__admin/health" *> $null
+                if ($LASTEXITCODE -eq 0) {
+                    $ready = $true
+                    break
+                }
+            }
+            Start-Sleep -Milliseconds 400
+        }
+        if (-not $ready) { throw "The job AWS Emulator did not pass its TLS health check." }
+        foreach ($file in "config", "emulator_credentials") {
+            & wslc cp "${jobEmuName}:$containerState/$file" $statePortDir *> $null
+            if ($LASTEXITCODE -ne 0) { throw "Could not copy the AWS Emulator $file file into the job." }
+        }
+        Write-Host "[pi-sandbox] AWS Emulator ready: $jobEmuName ($endpoint)"
+        $jobEmuArgs = @(
+            "--network", "container:$jobEmuName",
+            "-v", "${statePortDir}:${containerState}:ro",
+            "-e", "AWS_ENDPOINT_URL=$endpoint",
+            "-e", "AWS_CONFIG_FILE=$containerState/config",
+            "-e", "AWS_SHARED_CREDENTIALS_FILE=$containerState/emulator_credentials",
+            "-e", "AWS_CA_BUNDLE=$containerState/ca.pem",
+            "-e", "AWS_REGION=us-east-1",
+            "-e", "AWS_DEFAULT_REGION=us-east-1",
+            "-e", "AWS_EC2_METADATA_DISABLED=true",
+            "-e", "AWS_PAGER="
+        )
+    }
+
     $isBatch = [bool]$Prompt -or $NonInteractive
-    $proxyUrl = "http://${wslIp}:18888"
+    $proxyUrl = "http://${wslIp}:$egressPort"
     $wslcArgs = @("run", "--rm")
+    if ($ContainerName) {
+        $wslcArgs += @("--name", $ContainerName)
+    }
     if (-not $isBatch) {
         $wslcArgs += "-it"
     }
@@ -192,7 +302,7 @@ try {
         "-u", "agent",
         "-w", "/workspace",
         "-e", "STRATA_PROXY_TOKEN=$token",
-        "-e", "PI_PROXY_URL=http://${wslIp}:18080",
+        "-e", "PI_PROXY_URL=http://${wslIp}:$apiPort",
         "-e", "HTTP_PROXY=$proxyUrl",
         "-e", "HTTPS_PROXY=$proxyUrl",
         "-e", "http_proxy=$proxyUrl",
@@ -202,17 +312,19 @@ try {
         "-v", "${Workspace}:/workspace:rw",
         "-v", "${RefsDir}:/refs:ro",
         "-v", "${SessionsDir}:/home/agent/.pi/agent/sessions:rw",
-        "-v", "${runtimeModels}:/home/agent/.pi/agent/models.json:ro",
+        "-v", "${RuntimeModelsPath}:/home/agent/.pi/agent/models.json:ro",
         "-v", "$(Join-Path $PiConfigDir 'APPEND_SYSTEM.md'):/home/agent/.pi/agent/APPEND_SYSTEM.md:ro",
         "-v", "$(Join-Path $PiConfigDir 'extensions'):/home/agent/.pi/agent/extensions:ro",
         "-v", "$(Join-Path $PiConfigDir 'skills'):/home/agent/.pi/agent/skills:ro",
         "-v", "$(Join-Path $PiConfigDir 'agents'):/home/agent/.pi/agent/agents:ro",
         "-v", "$(Join-Path $PiConfigDir 'prompts'):/home/agent/.pi/agent/prompts:ro",
-        "-v", "$(Join-Path $SandboxDir 'shims\idf.py'):/usr/local/bin/idf.py:ro",
-        "-p", "127.0.0.1:3000:3000",
-        "-p", "127.0.0.1:5173:5173",
-        "-p", "127.0.0.1:8000:8000"
+        "-v", "$(Join-Path $SandboxDir 'shims\idf.py'):/usr/local/bin/idf.py:ro"
     )
+    if ($JobProfile -eq "aws-emulator") {
+        $wslcArgs += $jobEmuArgs
+    } else {
+        $wslcArgs += @("-p", "127.0.0.1:3000:3000", "-p", "127.0.0.1:5173:5173", "-p", "127.0.0.1:8000:8000")
+    }
 
     if ($ShmSize) {
         $wslcArgs += @("--shm-size", $ShmSize)
@@ -248,9 +360,14 @@ try {
         $runArgs += $PiArgs
     }
 
+    Stop-IfCancelled
     & wslc @runArgs
+    Stop-IfCancelled
+    if ($LASTEXITCODE -ne 0) {
+        throw "pi-sandbox exited with code $LASTEXITCODE"
+    }
 
-    if ($isBatch) {
+    if ($isBatch -and (Test-Path -LiteralPath (Join-Path $Workspace ".pi\verifier.json"))) {
         $doneFile = Join-Path $Workspace ".pi\DONE.json"
         for ($retry = 1; $retry -le 2; $retry++) {
             if (-not (Test-Path $doneFile)) { break }
@@ -264,7 +381,12 @@ try {
                 "--continue", "-p",
                 "Target score is not met yet. Continue using tools, finish all remaining deliverables (tests, E2E, README, git commit), and run verify_metrics until TARGET MET."
             )
+            Stop-IfCancelled
             & wslc @contArgs
+            Stop-IfCancelled
+            if ($LASTEXITCODE -ne 0) {
+                throw "pi-sandbox continuation exited with code $LASTEXITCODE"
+            }
         }
     }
 
@@ -278,7 +400,9 @@ try {
             "--continue", "-p",
             "[DREAM CONSOLIDATION] Review .pi/memory/dream.md: merge duplicate notes, promote durable cross-task lessons to [Principle], keep concrete [Dead End] warnings, and prune redundant [Note] lines so the file stays concise (< 6 KB). Do not modify source code."
         )
+        Stop-IfCancelled
         & wslc @consArgs
+        Stop-IfCancelled
     }
 
     # Post-task Dream evaluation report
@@ -289,6 +413,19 @@ try {
     }
 }
 finally {
+    if ($jobEmuName) { Stop-JobEmulator $jobEmuName }
+    if ($jobEmuState) {
+        $dir = Get-Item -LiteralPath $jobEmuState
+        if ($dir.FullName -eq (Join-Path $jobEmuRoot "$ContainerName.aws-emulator") -and
+            -not ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            Remove-Item -LiteralPath $dir.FullName -Recurse -Force
+        } else {
+            throw "Could not safely remove the job AWS Emulator state directory."
+        }
+    }
+    if ($temporaryModels) {
+        Remove-Item -LiteralPath $temporaryModels.FullName -ErrorAction SilentlyContinue
+    }
     if ($proxyProc -and -not $proxyProc.HasExited) {
         Stop-Process -Id $proxyProc.Id -Force -ErrorAction SilentlyContinue
         Write-Host "[pi-sandbox] Host proxy stopped." -ForegroundColor Yellow

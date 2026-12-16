@@ -27,6 +27,7 @@ import (
 	"pi-proxy/internal/jobs"
 	"pi-proxy/internal/lsp"
 	"pi-proxy/internal/mcp"
+	"pi-proxy/internal/mcpserver"
 	"pi-proxy/internal/sessions"
 	"pi-proxy/internal/strata"
 	"pi-proxy/internal/ui"
@@ -63,17 +64,18 @@ func (st *speedTracker) get() float64 {
 }
 
 type ServerDeps struct {
-	Cfg       *config.Store
-	APILog    *binlog.Logger
-	EgressLog *binlog.Logger
-	CtrlLog   *binlog.Logger
-	Runner    *jobs.Runner
-	Monitor   *health.Monitor
-	Arena     *arena.Service
-	Hub       *events.Hub
+	Cfg         *config.Store
+	APILog      *binlog.Logger
+	EgressLog   *binlog.Logger
+	CtrlLog     *binlog.Logger
+	Runner      *jobs.Runner
+	Monitor     *health.Monitor
+	Arena       *arena.Service
+	Hub         *events.Hub
 	LSP         *lsp.Manager
 	MCP         *mcp.Manager
 	StrataQueue *strata.Queue
+	PiServer    *mcpserver.Server
 	speed       *speedTracker
 }
 
@@ -146,6 +148,18 @@ func NewAPIHandler(d ServerDeps) http.Handler {
 			handleLogExport(d, w, r)
 		case r.URL.Path == "/admin/pi/sessions":
 			handlePiSessions(d, w, r)
+		case r.URL.Path == "/admin/pi/jobs":
+			if r.Method != http.MethodGet {
+				w.Header().Set("Allow", http.MethodGet)
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			var items []mcpserver.QueueItem
+			if d.PiServer != nil {
+				items = d.PiServer.QueueItems()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		case r.URL.Path == "/admin/pi/session":
 			handlePiSessionRead(d, w, r)
 		case r.URL.Path == "/admin/fs/tree":
