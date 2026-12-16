@@ -161,6 +161,7 @@ pi は起動ごとに生成したモデル設定を `~/.pi/agent/models.json` �
 | `/admin/health` | GET | 監視対象の up/failures。`PI_AUTO_HEAL=true` で 3 回連続失敗なら wslc で自動再起動（`container_auto_heal` を control.bin に記録） |
 | `/admin/dream/status` | GET | runId・overhead・記憶ファイル健康度（tier 集計・bloat）、dream-metrics/dream-evals の統合状態 |
 | `/admin/strata/queue` / `/admin/strata/chat` | GET / POST | 待ち行列の可視化、Strata へ直接チャット（UI の Strata スレッドの裏側） |
+| `/admin/pi/jobs` | GET | MCP ジョブの待機・実行・終了状態。Cockpit の **PI-SANDBOX MCP JOBS** に表示 |
 | `/admin/jobs`, `/admin/jobs/<id>` | GET | ジョブ一覧と個別（esp-idf async で得る jobId はここで追う）。イベント名は `esp_idf_queued`/`esp_idf_run`/`gh_ci_call` など |
 | `/admin/logs/recent?stream=api-audit|egress|control|all&tail=N` | GET | N既定80、最大500 |
 | `/admin/logs/export?stream=<api-audit\|egress\|control>&format=jsonl&tail=N` | GET | .bin → JSONL ダウンロード |
@@ -234,7 +235,10 @@ node .\eval-dream.mjs [--run <runId>] [--workspace <path>] [--no-judge] [--strat
 ## 14. Sync-Strata との接続で覚えておくこと
 
 - エンジンは既定で**直列1**。`PI_STRATA_CONCURRENCY` を上げるより subagent を chain にした方が実測は安定していた（Final Boss でも直列前提で回していた）。
-- MCP の `pi_run` はジョブ ID を返した後、必要に応じて Sync-Strata を起動する。起動中のログは `pi_job_status` で確認できる。Windows では PATH と pi-sandbox の隣の `sync-strata` を探す。別の場所にインストールした場合は `PI_SYNC_LAUNCHER` にランチャーの絶対パスを指定する。
+- MCP の `pi_run` はジョブ ID を返し、受付順に1件ずつ実行する。実行中のジョブをキャンセルした場合は、そのコンテナが停止してから次のジョブに進む。状態と起動ログは `pi_job_status` で確認できる。
+- `pi_run` の `profile` は `default`（省略時）または `aws-emulator`。AWS プロファイルではローカルの `aws-emulator:latest` をジョブ専用に起動し、TLS ヘルスチェック後にジョブに認証ファイルと接続先を渡す。終了やキャンセルの際はエミュレーターの停止後に次のジョブへ進む。
+- AWS プロファイルの接続先は `AWS_ENDPOINT_URL`。pi コンテナはエミュレーターとネットワークを共有し、発行された認証ファイルを読み取り専用で使う。ポートはホストのループバックだけに公開し、テレメトリは無効。
+- 実行時に必要に応じて Sync-Strata を起動する。Windows では PATH と pi-sandbox の隣の `sync-strata` を探す。別の場所にインストールした場合は `PI_SYNC_LAUNCHER` にランチャーの絶対パスを指定する。
 - デスクトップの実行状態に書き込めない場合は、ジョブの親ディレクトリ（`PI_WORKSPACES_DIR`、既定は `workspaces`）の `.sync-strata/settings.json` に `models_dir` を設定する。モデル本体を共用し、MCP の起動記録は `.sync-strata` に保存する。`SYNC_HOME` が指定されている場合はそちらを使う。
 - `-Model auto` はエンジン起動後に解決する。モデル ID が分かっている場合は `-Model <id>` で指定できる。
 - dsh（会話 UI）は `sync up` が起こし、URL は `sync gui-url`。`--api-only` / `--no-gui` で分離できる。`sync chat --preset speed|quality`、`sync doctor [--ssd]`、`sync down --engine|--dsh` も使える。

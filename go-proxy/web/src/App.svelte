@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { apiFetch, getToken, setToken, withTokenQuery } from './lib/api';
+  import { apiFetch, getToken, setToken, withTokenQuery, type PiJob } from './lib/api';
   import RuntimeMonitorPane from './components/RuntimeMonitorPane.svelte';
   import PiConsolePane from './components/PiConsolePane.svelte';
   import LogsEgressPane, { type LogItem } from './components/LogsEgressPane.svelte';
@@ -18,6 +18,7 @@
   let targets = $state<any[]>([]);
   let jobs = $state<any[]>([]);
   let strataQueue = $state<any[]>([]);
+  let piJobs = $state<PiJob[]>([]);
   let logs = $state<LogItem[]>([]);
   let arenaTurns = $state<ArenaTurn[]>([]);
 
@@ -30,8 +31,20 @@
   let arenaError = $state('');
 
   let es: EventSource | null = null;
+  let piJobsRequest = 0;
+
+  async function loadPiJobs() {
+    const request = ++piJobsRequest;
+    try {
+      const result = await apiFetch<{ items: PiJob[] | null }>('/admin/pi/jobs');
+      if (request === piJobsRequest) piJobs = result.items ?? [];
+    } catch {
+      if (request === piJobsRequest) piJobs = [];
+    }
+  }
 
   async function loadInitialState() {
+    void loadPiJobs();
     try {
       const [cfg, healthRes, jobsRes, queueRes, logsRes, advRes] = await Promise.all([
         apiFetch('/admin/config'),
@@ -63,6 +76,7 @@
 
     nextEs.addEventListener('ready', (e: MessageEvent) => {
       sseStatus = 'connected';
+      void loadPiJobs();
       try {
         const d = JSON.parse(e.data);
         if (typeof d?.tokPerSec === 'number' && d.tokPerSec > 0) {
@@ -93,6 +107,7 @@
         if (Array.isArray(ev?.data?.items)) strataQueue = ev.data.items;
       } catch {}
     });
+    nextEs.addEventListener('pi_jobs', () => { void loadPiJobs(); });
     nextEs.addEventListener('job', (e: MessageEvent) => {
       try {
         const ev = JSON.parse(e.data);
@@ -215,6 +230,7 @@
       {targets}
       {jobs}
       {strataQueue}
+      {piJobs}
       bind:autoHeal
       bind:healthIntervalSec
       onConfigSaved={loadInitialState}

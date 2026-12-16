@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
-  import { apiFetch, shortTime } from '../lib/api';
+  import { apiFetch, shortTime, type PiJob } from '../lib/api';
 
   interface DreamEvent {
     ts: string;
@@ -74,6 +74,7 @@
     targets = [],
     jobs = [],
     strataQueue = [],
+    piJobs = [],
     autoHeal = $bindable(true),
     healthIntervalSec = $bindable(10),
     onConfigSaved
@@ -81,6 +82,7 @@
     targets: HealthTarget[];
     jobs: Job[];
     strataQueue?: QueueItem[];
+    piJobs?: PiJob[];
     autoHeal: boolean;
     healthIntervalSec: number;
     onConfigSaved: () => void;
@@ -232,6 +234,30 @@
             </tr>
           {/each}
         {/if}
+      </tbody>
+    </table>
+
+    <div class="sec-label">PI-SANDBOX MCP JOBS</div>
+    <table class="fixed-cols" style="margin-bottom: 8px;">
+      <thead>
+        <tr><th>Job ID</th><th>Profile</th><th>Status</th><th>Queued</th><th>Started</th></tr>
+      </thead>
+      <tbody>
+        {#each piJobs as job (job.id)}
+          <tr>
+            <td><code>{job.id}</code></td>
+            <td><code>{job.profile}</code></td>
+            <td>
+              <span class="tag {job.status === 'failed' ? 'err' : job.status === 'running' || job.status === 'completed' ? 'ok' : 'warn'}">
+                {job.status.toUpperCase()}
+              </span>
+            </td>
+            <td class="sub">{shortTime(job.queuedAt)}</td>
+            <td class="sub">{job.startedAt ? shortTime(job.startedAt) : '-'}</td>
+          </tr>
+        {:else}
+          <tr><td colspan="5" class="sub">MCPジョブなし</td></tr>
+        {/each}
       </tbody>
     </table>
 

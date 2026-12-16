@@ -46,16 +46,19 @@ type RunParams struct {
 	RefsFiles   map[string]string `json:"refs_files,omitempty"`
 	Image       string            `json:"image,omitempty"`
 	Model       string            `json:"model,omitempty"`
+	Profile     string            `json:"profile,omitempty"`
 	EnableDream bool              `json:"enable_dream,omitempty"`
 }
 
 type JobStatus string
 
 const (
-	JobRunning   JobStatus = "running"
-	JobCompleted JobStatus = "completed"
-	JobFailed    JobStatus = "failed"
-	JobCancelled JobStatus = "cancelled"
+	JobQueued     JobStatus = "queued"
+	JobRunning    JobStatus = "running"
+	JobCancelling JobStatus = "cancelling"
+	JobCompleted  JobStatus = "completed"
+	JobFailed     JobStatus = "failed"
+	JobCancelled  JobStatus = "cancelled"
 )
 
 func (s JobStatus) IsTerminal() bool {
@@ -70,13 +73,24 @@ type JobSnapshot struct {
 	RepoURL          string          `json:"repo_url,omitempty"`
 	Project          string          `json:"project,omitempty"`
 	Model            string          `json:"model,omitempty"`
-	StartedAt        time.Time       `json:"started_at"`
+	Profile          string          `json:"profile"`
+	QueuedAt         time.Time       `json:"queued_at"`
+	StartedAt        time.Time       `json:"started_at,omitzero"`
 	FinishedAt       time.Time       `json:"finished_at,omitempty"`
 	CommitSHA        string          `json:"commit_sha,omitempty"`
 	DoneJSON         json.RawMessage `json:"done_json,omitempty"`
 	VerifierTampered bool            `json:"verifier_tampered,omitempty"`
 	LogTail          string          `json:"log_tail,omitempty"`
 	Error            string          `json:"error,omitempty"`
+}
+
+// QueueItem is the console view and omits workspace paths and job logs.
+type QueueItem struct {
+	ID        string    `json:"id"`
+	Status    JobStatus `json:"status"`
+	Profile   string    `json:"profile"`
+	QueuedAt  time.Time `json:"queuedAt"`
+	StartedAt time.Time `json:"startedAt,omitzero"`
 }
 
 type ringLog struct {
@@ -136,6 +150,9 @@ func (j *jobEntry) finish(status JobStatus, commitSHA string, verifierTampered b
 		j.mu.Unlock()
 		return
 	}
+	if j.snap.Status == JobCancelling {
+		status, errMsg = JobCancelled, "cancelled by pi_job_cancel"
+	}
 	j.snap.Status = status
 	j.snap.CommitSHA = commitSHA
 	j.snap.VerifierTampered = verifierTampered
@@ -145,12 +162,81 @@ func (j *jobEntry) finish(status JobStatus, commitSHA string, verifierTampered b
 	j.doneOnce.Do(func() { close(j.doneCh) })
 }
 
+func (j *jobEntry) start() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.snap.Status != JobQueued {
+		return false
+	}
+	j.snap.Status = JobRunning
+	j.snap.StartedAt = time.Now()
+	return true
+}
+
+func (j *jobEntry) requestCancel() {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	switch j.snap.Status {
+	case JobQueued:
+		j.cancel()
+		j.snap.Status = JobCancelled
+		j.snap.Error = "cancelled before start"
+		j.snap.FinishedAt = time.Now()
+		j.doneOnce.Do(func() { close(j.doneCh) })
+	case JobRunning:
+		j.snap.Status = JobCancelling
+		j.cancel()
+	}
+}
+
 type Server struct {
 	cfg           Config
 	mu            sync.RWMutex
 	jobs          map[string]*jobEntry
 	nextJob       atomic.Uint64
 	strataStartup chan struct{}
+	pending       []func()
+	draining      bool
+	onJobsChanged func()
+}
+
+// SetOnJobsChanged connects notifications before the transport starts accepting requests.
+func (s *Server) SetOnJobsChanged(notify func()) {
+	s.onJobsChanged = notify
+}
+
+func (s *Server) notifyJobsChanged() {
+	if s.onJobsChanged != nil {
+		s.onJobsChanged()
+	}
+}
+
+func (s *Server) QueueItems() []QueueItem {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	active := make([]QueueItem, 0)
+	history := make([]QueueItem, 0)
+	for _, entry := range s.jobs {
+		entry.mu.Lock()
+		item := QueueItem{
+			ID: entry.snap.JobID, Status: entry.snap.Status, Profile: entry.snap.Profile,
+			QueuedAt: entry.snap.QueuedAt, StartedAt: entry.snap.StartedAt,
+		}
+		entry.mu.Unlock()
+		if item.Status.IsTerminal() {
+			history = append(history, item)
+		} else {
+			active = append(active, item)
+		}
+	}
+	sort.Slice(active, func(i, j int) bool {
+		if (active[i].Status == JobQueued) != (active[j].Status == JobQueued) {
+			return active[i].Status != JobQueued
+		}
+		return active[i].QueuedAt.Before(active[j].QueuedAt)
+	})
+	sort.Slice(history, func(i, j int) bool { return history[j].QueuedAt.Before(history[i].QueuedAt) })
+	return append(active, history[:min(20, len(history))]...)
 }
 
 func New(cfg Config) *Server {
@@ -239,11 +325,23 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 	case "pi_status":
 		models, online := s.checkStrata(ctx)
 		jobs := s.listJobs()
+		queued, running := 0, 0
+		for _, job := range jobs {
+			switch job.Status {
+			case JobQueued:
+				queued++
+			case JobRunning, JobCancelling:
+				running++
+			}
+		}
 		raw, _ := json.MarshalIndent(map[string]any{
 			"strata_online":      online,
 			"strata_models":      models,
 			"allowed_local_root": s.cfg.AllowedLocalRoot,
 			"jobs_count":         len(jobs),
+			"jobs_queued":        queued,
+			"jobs_running":       running,
+			"job_concurrency":    1,
 			"jobs":               jobs,
 		}, "", "  ")
 		return string(raw), false
@@ -316,14 +414,8 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		if !ok {
 			return "job not found: " + p.JobID, true
 		}
-		j.mu.Lock()
-		isTerm := j.snap.Status.IsTerminal()
-		cancel := j.cancel
-		j.mu.Unlock()
-		if !isTerm {
-			cancel()
-			j.finish(JobCancelled, "", false, "cancelled by pi_job_cancel")
-		}
+		j.requestCancel()
+		s.notifyJobsChanged()
 		raw, _ := json.MarshalIndent(j.snapshot(), "", "  ")
 		return string(raw), false
 
@@ -340,8 +432,8 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			return "job not found: " + p.JobID, true
 		}
 		snap := j.snapshot()
-		if snap.Status == JobRunning {
-			return "job is still running; wait for completion before pushing", true
+		if !snap.Status.IsTerminal() {
+			return "job has not finished; wait for completion before pushing", true
 		}
 		branch := p.BranchName
 		if branch == "" {
@@ -367,6 +459,13 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 func (s *Server) startJob(ctx context.Context, p RunParams) (JobSnapshot, error) {
 	if strings.TrimSpace(p.Prompt) == "" {
 		return JobSnapshot{}, errors.New("prompt is required")
+	}
+	switch p.Profile {
+	case "":
+		p.Profile = "default"
+	case "default", "aws-emulator":
+	default:
+		return JobSnapshot{}, errors.New("profile must be default or aws-emulator")
 	}
 	if p.RepoURL == "" && p.Project == "" {
 		return JobSnapshot{}, errors.New("either repo_url or project is required")
@@ -399,25 +498,27 @@ func (s *Server) startJob(ctx context.Context, p RunParams) (JobSnapshot, error)
 	entry := &jobEntry{
 		snap: JobSnapshot{
 			JobID:     jobID,
-			Status:    JobRunning,
+			Status:    JobQueued,
 			Workspace: ws,
 			RefsDir:   refsDir,
 			RepoURL:   p.RepoURL,
 			Project:   p.Project,
 			Model:     model,
-			StartedAt: time.Now(),
+			Profile:   p.Profile,
+			QueuedAt:  time.Now(),
 		},
 		logs:   &ringLog{max: 128 * 1024},
 		cancel: cancel,
 		doneCh: make(chan struct{}),
 	}
 
-	s.mu.Lock()
-	s.jobs[jobID] = entry
-	s.mu.Unlock()
-
-	go func() {
+	run := func() {
+		if !entry.start() {
+			return
+		}
 		defer cancel()
+		s.notifyJobsChanged()
+		defer s.notifyJobsChanged()
 		err := s.ensureStrataReady(jobCtx, entry.logs)
 		if err == nil {
 			err = s.runTask(jobCtx, ws, refsDir, p, entry.logs)
@@ -433,9 +534,36 @@ func (s *Server) startJob(ctx context.Context, p RunParams) (JobSnapshot, error)
 			return
 		}
 		entry.finish(JobCompleted, sha, tampered, "")
-	}()
+	}
 
-	return entry.snapshot(), nil
+	snap := entry.snapshot()
+	s.mu.Lock()
+	s.jobs[jobID] = entry
+	s.pending = append(s.pending, run)
+	if !s.draining {
+		s.draining = true
+		go s.drainJobs()
+	}
+	s.mu.Unlock()
+	s.notifyJobsChanged()
+	return snap, nil
+}
+
+func (s *Server) drainJobs() {
+	for {
+		s.mu.Lock()
+		if len(s.pending) == 0 {
+			s.pending = nil
+			s.draining = false
+			s.mu.Unlock()
+			return
+		}
+		run := s.pending[0]
+		s.pending[0] = nil
+		s.pending = s.pending[1:]
+		s.mu.Unlock()
+		run()
+	}
 }
 
 func (s *Server) resolveLocalProject(project string) (string, error) {
@@ -666,6 +794,9 @@ func (s *Server) runTask(ctx context.Context, workspace, refsDir string, p RunPa
 	if s.cfg.RunTaskFn != nil {
 		return s.cfg.RunTaskFn(ctx, workspace, p, logOut)
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	promptFile := filepath.Join(s.cfg.WorkspacesDir, filepath.Base(workspace)+".prompt.md")
 	if err := os.WriteFile(promptFile, []byte(p.Prompt), 0o600); err != nil {
 		return err
@@ -676,6 +807,8 @@ func (s *Server) runTask(ctx context.Context, workspace, refsDir string, p RunPa
 		return fmt.Errorf("create job models file: %w", err)
 	}
 	defer func() { _ = os.Remove(modelsFile.Name()) }()
+	cancelFile := modelsFile.Name() + ".cancel"
+	defer func() { _ = os.Remove(cancelFile) }()
 	if err := modelsFile.Close(); err != nil {
 		return fmt.Errorf("close job models file: %w", err)
 	}
@@ -686,6 +819,8 @@ func (s *Server) runTask(ctx context.Context, workspace, refsDir string, p RunPa
 		"-Workspace", workspace,
 		"-PromptFile", promptFile,
 		"-RuntimeModelsPath", modelsFile.Name(),
+		"-ContainerName", filepath.Base(workspace),
+		"-CancelFile", cancelFile,
 		"-NonInteractive",
 		"-GitHubToken", "", // Never pass GITHUB_TOKEN into the container!
 	}
@@ -698,11 +833,14 @@ func (s *Server) runTask(ctx context.Context, workspace, refsDir string, p RunPa
 	if p.Model != "" {
 		args = append(args, "-Model", p.Model)
 	}
+	if p.Profile == "aws-emulator" {
+		args = append(args, "-JobProfile", p.Profile)
+	}
 	if p.EnableDream {
 		args = append(args, "-EnableDream")
 	}
 
-	cmd := exec.CommandContext(ctx, "pwsh", args...)
+	cmd := exec.Command("pwsh", args...)
 	// Strip GitHub tokens from child environment as defense-in-depth
 	for _, kv := range os.Environ() {
 		upper := strings.ToUpper(kv)
@@ -719,7 +857,42 @@ func (s *Server) runTask(ctx context.Context, workspace, refsDir string, p RunPa
 	}
 	cmd.Stdout = logOut
 	cmd.Stderr = logOut
-	return cmd.Run()
+	runnerDone := make(chan struct{})
+	cancelDone := make(chan struct{})
+	cancelWatch := context.AfterFunc(ctx, func() {
+		defer close(cancelDone)
+		if err := os.WriteFile(cancelFile, nil, 0o600); err != nil {
+			_, _ = fmt.Fprintf(logOut, "Could not signal launcher cancellation: %v\n", err)
+		}
+		// The launcher owns the container. Let it exit after WSL stops the container
+		// so a cancelled job cannot leave GPU work running behind the next job.
+		s.stopJobContainer(filepath.Base(workspace), runnerDone)
+	})
+	err = cmd.Run()
+	close(runnerDone)
+	if !cancelWatch() {
+		<-cancelDone
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+func (s *Server) stopJobContainer(name string, runnerDone <-chan struct{}) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-runnerDone:
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			// Before wslc has created the container, a stop may report not found.
+			_ = exec.CommandContext(ctx, "wslc", "container", "stop", "--time", "3", name).Run()
+			cancel()
+		}
+	}
 }
 
 func (s *Server) pushBranch(ctx context.Context, workspace, branchName string) (string, error) {
@@ -780,7 +953,7 @@ func toolSchemas() []map[string]any {
 		},
 		{
 			"name":        "pi_run",
-			"description": "Launch a long-running autonomous coding task inside wslc pi-sandbox using local Sync-Strata GPU LLM. Auto-starts Sync-Strata if stopped. Returns job_id immediately.",
+			"description": "Queue an autonomous pi-sandbox job on the local Sync-Strata GPU. One job runs at a time, in submission order. Returns job_id immediately.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -791,6 +964,7 @@ func toolSchemas() []map[string]any {
 					"refs_files":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Optional map of relative path -> content mounted read-only at /refs (prevents reward hacking and keeps repo clean)"},
 					"image":        map[string]any{"type": "string", "description": "Container image (default: pi-sandbox:latest, or pi-sandbox-web:latest)"},
 					"model":        map[string]any{"type": "string", "description": "Model ID (default: auto = loaded Sync-Strata model)"},
+					"profile":      map[string]any{"type": "string", "enum": []string{"default", "aws-emulator"}, "default": "default", "description": "Job startup profile. aws-emulator starts a job-local emulator and stops it before the next job."},
 					"enable_dream": map[string]any{"type": "boolean", "description": "Enable Dream self-consolidation harness"},
 				},
 				"required": []string{"prompt"},
