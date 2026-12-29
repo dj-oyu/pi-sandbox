@@ -364,8 +364,12 @@ try {
         $temporaryModels = New-TemporaryFile
         $RuntimeModelsPath = $temporaryModels.FullName
     }
-    (Get-Content (Join-Path $SandboxDir "models.json") -Raw).Replace("__WSL_HOST_IP__:18080", "${wslIp}:$apiPort").Replace("Sync-Strata (__STRATA_MODEL_ID__)", "$backendLabel (__STRATA_MODEL_ID__)").Replace("__STRATA_MODEL_ID__", $Model) |
-        Set-Content -LiteralPath $RuntimeModelsPath -Encoding UTF8
+    $modelsObj = Get-Content (Join-Path $SandboxDir "models.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    $providerObj = $modelsObj.providers.'sync-strata'
+    $providerObj.baseUrl = "http://${wslIp}:$apiPort/v1"
+    $providerObj.models[0].id = $Model
+    $providerObj.models[0].name = "$backendLabel ($Model)"
+    $modelsObj | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $RuntimeModelsPath -Encoding UTF8
 
     if ($PromptFile) {
         if (-not (Test-Path $PromptFile)) {

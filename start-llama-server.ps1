@@ -12,7 +12,7 @@ param(
     [int]$Port = 8081,
 
     [Parameter(Mandatory = $false)]
-    [int]$CtxSize = 32768,
+    [int]$CtxSize = 65536,
 
     [Parameter(Mandatory = $false)]
     [int]$GpuLayers = 99,
