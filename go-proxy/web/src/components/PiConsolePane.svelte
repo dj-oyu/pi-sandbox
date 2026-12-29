@@ -304,7 +304,7 @@
       <input
         bind:value={promptInput}
         style="flex:1;"
-        placeholder="Sync-Strata へ直接テスト送信 (/admin/strata/chat)..."
+        placeholder="ローカルLLMへ直接テスト送信 (/admin/strata/chat)..."
         onkeydown={(e) => e.key === 'Enter' && sendManualChat()}
       />
       <button onclick={sendManualChat} disabled={sending}>送信</button>

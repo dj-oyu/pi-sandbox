@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -52,8 +54,12 @@ func generateToken() string {
 func runMCPServer() {
 	exeDir, _ := os.Executable()
 	baseDir := envStr("PI_SANDBOX_DIR", filepath.Dir(exeDir))
+	loadEnvLocal(filepath.Join(baseDir, ".env.local"))
+	backend := envStr("PI_BACKEND", config.BackendLlamaServer)
 	strataHost := envStr("STRATA_HOST", "127.0.0.1")
 	strataPort := envInt("STRATA_PORT", 8080)
+	llamaHost := envStr("LLAMA_SERVER_HOST", "127.0.0.1")
+	llamaPort := envInt("LLAMA_SERVER_PORT", 8081)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -64,11 +70,19 @@ func runMCPServer() {
 	}
 	srv := mcpserver.New(mcpserver.Config{
 		SandboxDir:       baseDir,
+		Backend:          backend,
 		StrataURL:        fmt.Sprintf("http://%s:%d", strataHost, strataPort),
+		LlamaURL:         fmt.Sprintf("http://%s:%d", llamaHost, llamaPort),
 		AllowedLocalRoot: os.Getenv("PI_ALLOWED_LOCAL_ROOT"),
 		WorkspacesDir:    envStr("PI_WORKSPACES_DIR", filepath.Join(baseDir, "workspaces")),
 		ProxyToken:       proxyToken,
 		SyncLauncher:     os.Getenv("PI_SYNC_LAUNCHER"),
+		LlamaExe:         os.Getenv("PI_LLAMA_EXE"),
+		LlamaModelsDir:   os.Getenv("PI_LLAMA_MODELS_DIR"),
+		LlamaModel:       os.Getenv("PI_LLAMA_MODEL"),
+		LlamaDraftModel:  os.Getenv("PI_LLAMA_DRAFT_MODEL"),
+		LlamaMmproj:      os.Getenv("PI_LLAMA_MMPROJ"),
+		LlamaArgs:        os.Getenv("PI_LLAMA_ARGS"),
 	})
 	cleanup, err := startProxyRuntime(ctx, baseDir, proxyToken, true, false, srv)
 	if err != nil {
@@ -97,6 +111,7 @@ func runExportCLI(args []string) {
 func runServe() {
 	exeDir, _ := os.Executable()
 	baseDir := filepath.Dir(exeDir)
+	loadEnvLocal(filepath.Join(baseDir, ".env.local"))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -135,8 +150,11 @@ func startProxyRuntime(ctx context.Context, baseDir, proxyToken string, trustLoo
 		BindHost:           envStr("PI_PROXY_BIND", "0.0.0.0"),
 		APIPort:            envInt("PI_API_PROXY_PORT", 18080),
 		EgressPort:         envInt("PI_EGRESS_PROXY_PORT", 18888),
+		Backend:            envStr("PI_BACKEND", config.BackendLlamaServer),
 		StrataHost:         envStr("STRATA_HOST", "127.0.0.1"),
 		StrataPort:         envInt("STRATA_PORT", 8080),
+		LlamaHost:          envStr("LLAMA_SERVER_HOST", "127.0.0.1"),
+		LlamaPort:          envInt("LLAMA_SERVER_PORT", 8081),
 		StrataConcurrency:  envInt("PI_STRATA_CONCURRENCY", 1),
 		ProxyToken:         proxyToken,
 		TrustLoopbackAdmin: trustLoopbackAdmin,
@@ -228,7 +246,8 @@ func startProxyRuntime(ctx context.Context, baseDir, proxyToken string, trustLoo
 	}
 
 	go func() {
-		log.Printf("[pi-proxy] API/Control proxy listening on %s -> http://%s:%d (UI: /admin/ui)", apiSrv.Addr, c.StrataHost, c.StrataPort)
+		cur := cfg.Get()
+		log.Printf("[pi-proxy] API/Control proxy listening on %s -> %s (%s) (UI: /admin/ui)", apiSrv.Addr, cur.ActiveBackendURL(), cur.ActiveBackend())
 		if err := apiSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			if fatalOnListenErr {
 				log.Fatalf("api server: %v", err)
@@ -262,6 +281,36 @@ func envStr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// loadEnvLocal loads KEY=VALUE pairs from an optional local override file
+// without overwriting environment variables that are already set.
+func loadEnvLocal(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		if k == "" || os.Getenv(k) != "" {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			v = v[1 : len(v)-1]
+		}
+		_ = os.Setenv(k, v)
+	}
 }
 
 func envInt(k string, def int) int {
