@@ -209,7 +209,7 @@ if (-not $detectedModel -and -not $NoAutoStart) {
         $startedSyncLauncher = $syncLauncher
     }
 
-    $deadline = [DateTime]::UtcNow.AddSeconds(90)
+    $deadline = [DateTime]::UtcNow.AddSeconds(180)
     while ([DateTime]::UtcNow -lt $deadline) {
         Stop-IfCancelled
         if ($startedBackendProc -and $startedBackendProc.HasExited) {
@@ -225,7 +225,7 @@ if (-not $detectedModel -and -not $NoAutoStart) {
         } elseif ($startedBackendKind -eq "sync-strata" -and $startedSyncLauncher) {
             & $startedSyncLauncher down *> $null
         }
-        throw "$backendLabel did not become ready at $BackendUrl within 90s."
+        throw "$backendLabel did not become ready at $BackendUrl within 180s."
     }
     Write-Host "[pi-sandbox] $backendLabel ready (managed: will stop on exit)." -ForegroundColor Green
 }

@@ -721,7 +721,7 @@ func (s *Server) ensureBackendReady(ctx context.Context, backend string, logOut 
 			return nil, fmt.Errorf("sync up --api-only failed: %w", err)
 		}
 	}
-	deadline := time.Now().Add(90 * time.Second)
+	deadline := time.Now().Add(180 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, ok := s.checkBackend(ctx, backend); ok {
 			return cleanup, nil
@@ -738,7 +738,7 @@ func (s *Server) ensureBackendReady(ctx context.Context, backend string, logOut 
 	if cleanup != nil {
 		cleanup()
 	}
-	return nil, fmt.Errorf("%s did not become ready within 90s", label)
+	return nil, fmt.Errorf("%s did not become ready within 180s", label)
 }
 
 func (s *Server) startLlamaServer(ctx context.Context, logOut io.Writer) (func(), error) {
