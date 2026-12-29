@@ -15,6 +15,13 @@ param(
     [string]$Model = "auto",
 
     [Parameter(Mandatory = $false)]
+    [ValidateSet("auto", "sync-strata", "llama-server")]
+    [string]$Backend = "auto",
+
+    [Parameter(Mandatory = $false)]
+    [string]$BackendUrl = "",
+
+    [Parameter(Mandatory = $false)]
     [string]$ShmSize = "",
 
     [Parameter(Mandatory = $false)]
@@ -45,6 +52,9 @@ param(
     [Parameter(Mandatory = $false)]
     [switch]$EnableDream,
 
+    [Parameter(Mandatory = $false)]
+    [switch]$NoAutoStart,
+
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$PiArgs
 )
@@ -73,6 +83,21 @@ function Stop-JobEmulator([string]$Name) {
     }
 }
 $SandboxDir = $PSScriptRoot
+# Load optional gitignored .env.local without overriding explicit env vars
+$envLocal = Join-Path $SandboxDir ".env.local"
+if (Test-Path -LiteralPath $envLocal) {
+    Get-Content -LiteralPath $envLocal -Encoding UTF8 | ForEach-Object {
+        $line = $_.Trim()
+        if (-not $line -or $line.StartsWith("#")) { return }
+        $idx = $line.IndexOf("=")
+        if ($idx -le 0) { return }
+        $k = $line.Substring(0, $idx).Trim()
+        $v = $line.Substring($idx + 1).Trim().Trim('"').Trim("'")
+        if (-not [Environment]::GetEnvironmentVariable($k, "Process")) {
+            [Environment]::SetEnvironmentVariable($k, $v, "Process")
+        }
+    }
+}
 if (-not $RefsDir) {
     $RefsDir = Join-Path $SandboxDir "refs"
 }
@@ -105,16 +130,112 @@ if (-not $wslIp) {
     $wslIp = "127.0.0.1"
 }
 
-# Resolve loaded Sync-Strata model ID automatically when -Model auto
-if ($Model -eq "auto") {
+# Resolve active backend (default: llama-server; overridable via -Backend or PI_BACKEND)
+$explicitBackend = $Backend -ne "auto"
+if ($Backend -eq "auto") {
+    $envBackend = if ($env:PI_BACKEND) { $env:PI_BACKEND.ToLower().Trim() } else { "llama-server" }
+    if ($envBackend -in @("sync-strata", "strata")) {
+        $Backend = "sync-strata"
+    } else {
+        $Backend = "llama-server"
+    }
+}
+if (-not $BackendUrl) {
+    if ($env:PI_BACKEND_URL) {
+        $BackendUrl = $env:PI_BACKEND_URL.TrimEnd('/')
+    } elseif ($Backend -eq "llama-server") {
+        $lh = if ($env:LLAMA_SERVER_HOST) { $env:LLAMA_SERVER_HOST } else { "127.0.0.1" }
+        $lp = if ($env:LLAMA_SERVER_PORT) { $env:LLAMA_SERVER_PORT } else { "8081" }
+        $BackendUrl = "http://${lh}:$lp"
+    } else {
+        $sh = if ($env:STRATA_HOST) { $env:STRATA_HOST } else { "127.0.0.1" }
+        $sp = if ($env:STRATA_PORT) { $env:STRATA_PORT } else { "8080" }
+        $BackendUrl = "http://${sh}:$sp"
+    }
+}
+$BackendUrl = $BackendUrl.TrimEnd('/')
+$backendLabel = if ($Backend -eq "llama-server") { "llama-server" } else { "Sync-Strata" }
+
+function Test-BackendOnline([string]$Url) {
     try {
-        $modelsResp = Invoke-RestMethod -Uri "http://127.0.0.1:8080/v1/models" -TimeoutSec 2 -ErrorAction Stop
-        if ($modelsResp.data -and $modelsResp.data[0].id) {
-            $Model = $modelsResp.data[0].id
+        $r = Invoke-RestMethod -Uri "$Url/v1/models" -TimeoutSec 2 -ErrorAction Stop
+        if ($r.data -and $r.data[0].id) { return $r.data[0].id }
+        return "__ok__"
+    } catch {
+        return $null
+    }
+}
+
+$startedBackendProc = $null
+$startedBackendKind = ""
+$startedSyncLauncher = ""
+
+$detectedModel = Test-BackendOnline $BackendUrl
+if (-not $detectedModel -and -not $NoAutoStart) {
+    Stop-IfCancelled
+    if ($Backend -eq "llama-server") {
+        $llamaScript = Join-Path $SandboxDir "start-llama-server.ps1"
+        if (-not (Test-Path -LiteralPath $llamaScript)) {
+            throw "start-llama-server.ps1 not found: $llamaScript"
         }
-    } catch {}
-    if ($Model -eq "auto") {
-        $Model = "qwen3.8-flash-next-sync-s"
+        $bu = [uri]$BackendUrl
+        $llamaOutLog = Join-Path $LogsDir "llama-server.out.log"
+        $llamaErrLog = Join-Path $LogsDir "llama-server.err.log"
+        Write-Host "[pi-sandbox] $backendLabel is not running at $BackendUrl; starting automatically..." -ForegroundColor Yellow
+        $startedBackendProc = Start-Process -FilePath "pwsh" `
+            -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $llamaScript, "-HostAddr", $bu.Host, "-Port", "$($bu.Port)") `
+            -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput $llamaOutLog `
+            -RedirectStandardError $llamaErrLog
+        $startedBackendKind = "llama-server"
+    } else {
+        $syncLauncher = $env:PI_SYNC_LAUNCHER
+        if (-not $syncLauncher) {
+            foreach ($cand in @("sync.cmd", "sync.exe", (Join-Path (Split-Path -Parent $SandboxDir) "sync-strata\app\launcher\sync.cmd"))) {
+                $found = Get-Command $cand -ErrorAction SilentlyContinue
+                if ($found) { $syncLauncher = $found.Source; break }
+                if (Test-Path -LiteralPath $cand) { $syncLauncher = $cand; break }
+            }
+        }
+        if (-not $syncLauncher) {
+            throw "Sync-Strata launcher not found; set PI_SYNC_LAUNCHER or start Sync-Strata manually."
+        }
+        Write-Host "[pi-sandbox] $backendLabel is not running at $BackendUrl; starting automatically via $syncLauncher..." -ForegroundColor Yellow
+        & $syncLauncher up --api-only
+        if ($LASTEXITCODE -ne 0) {
+            throw "Sync-Strata auto-start failed (exit $LASTEXITCODE)."
+        }
+        $startedBackendKind = "sync-strata"
+        $startedSyncLauncher = $syncLauncher
+    }
+
+    $deadline = [DateTime]::UtcNow.AddSeconds(90)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        Stop-IfCancelled
+        if ($startedBackendProc -and $startedBackendProc.HasExited) {
+            throw "$backendLabel exited unexpectedly during startup (code $($startedBackendProc.ExitCode)). Check $LogsDir\llama-server.err.log"
+        }
+        $detectedModel = Test-BackendOnline $BackendUrl
+        if ($detectedModel) { break }
+        Start-Sleep -Seconds 1
+    }
+    if (-not $detectedModel) {
+        if ($startedBackendProc -and -not $startedBackendProc.HasExited) {
+            & taskkill /T /F /PID $startedBackendProc.Id *> $null
+        } elseif ($startedBackendKind -eq "sync-strata" -and $startedSyncLauncher) {
+            & $startedSyncLauncher down *> $null
+        }
+        throw "$backendLabel did not become ready at $BackendUrl within 90s."
+    }
+    Write-Host "[pi-sandbox] $backendLabel ready (managed: will stop on exit)." -ForegroundColor Green
+}
+
+# Resolve loaded model ID automatically when -Model auto
+if ($Model -eq "auto") {
+    if ($detectedModel -and $detectedModel -ne "__ok__") {
+        $Model = $detectedModel
+    } else {
+        $Model = if ($Backend -eq "llama-server") { "local" } else { "qwen3.8-flash-next-sync-s" }
     }
 }
 
@@ -185,7 +306,21 @@ if ($reuseResident) {
     try {
         $hdrs = @{ "Content-Type" = "application/json" }
         if ($token) { $hdrs["Authorization"] = "Bearer $token" }
-        $body = @{ workspace = $Workspace } | ConvertTo-Json -Compress
+        $patchObj = @{ workspace = $Workspace }
+        if ($explicitBackend) {
+            $patchObj["backend"] = $Backend
+            try {
+                $bu = [uri]$BackendUrl
+                if ($Backend -eq "llama-server") {
+                    $patchObj["llamaHost"] = $bu.Host
+                    $patchObj["llamaPort"] = $bu.Port
+                } else {
+                    $patchObj["strataHost"] = $bu.Host
+                    $patchObj["strataPort"] = $bu.Port
+                }
+            } catch {}
+        }
+        $body = $patchObj | ConvertTo-Json -Compress
         Invoke-RestMethod -Method Patch -Uri "http://127.0.0.1:$apiPort/admin/config" -Headers $hdrs -Body $body -TimeoutSec 2 | Out-Null
     } catch {}
 } else {
@@ -193,6 +328,17 @@ if ($reuseResident) {
     $env:PI_LOG_DIR = $LogsDir
     $env:PI_WORKSPACE = $Workspace
     $env:PI_ALLOWLIST = Join-Path $SandboxDir "allowlist.json"
+    $env:PI_BACKEND = $Backend
+    try {
+        $bu = [uri]$BackendUrl
+        if ($Backend -eq "llama-server") {
+            $env:LLAMA_SERVER_HOST = $bu.Host
+            $env:LLAMA_SERVER_PORT = [string]$bu.Port
+        } else {
+            $env:STRATA_HOST = $bu.Host
+            $env:STRATA_PORT = [string]$bu.Port
+        }
+    } catch {}
     $proxyProc = Start-Process -FilePath $proxyExe -PassThru -NoNewWindow
 
     Start-Sleep -Milliseconds 600
@@ -201,7 +347,7 @@ if ($reuseResident) {
     }
 }
 
-Write-Host "[pi-sandbox] Host IP: $wslIp | Logs: $LogsDir" -ForegroundColor Cyan
+Write-Host "[pi-sandbox] Host IP: $wslIp | Backend: $backendLabel ($BackendUrl) | Model: $Model | Logs: $LogsDir" -ForegroundColor Cyan
 if (-not ($Prompt -or $PromptFile -or $NonInteractive)) {
     Write-Host "[pi-sandbox] Control UI: http://127.0.0.1:$apiPort/admin/ui/?token=$([uri]::EscapeDataString($token))" -ForegroundColor Green
 }
@@ -218,7 +364,7 @@ try {
         $temporaryModels = New-TemporaryFile
         $RuntimeModelsPath = $temporaryModels.FullName
     }
-    (Get-Content (Join-Path $SandboxDir "models.json") -Raw).Replace("__WSL_HOST_IP__:18080", "${wslIp}:$apiPort").Replace("__STRATA_MODEL_ID__", $Model) |
+    (Get-Content (Join-Path $SandboxDir "models.json") -Raw).Replace("__WSL_HOST_IP__:18080", "${wslIp}:$apiPort").Replace("Sync-Strata (__STRATA_MODEL_ID__)", "$backendLabel (__STRATA_MODEL_ID__)").Replace("__STRATA_MODEL_ID__", $Model) |
         Set-Content -LiteralPath $RuntimeModelsPath -Encoding UTF8
 
     if ($PromptFile) {
@@ -433,5 +579,14 @@ finally {
     if ($awsEmuContainerName) {
         & wslc container stop $awsEmuContainerName 2>$null | Out-Null
         Write-Host "[pi-sandbox] aws-emulator ($awsEmuContainerName) stopped." -ForegroundColor Yellow
+    }
+    if ($startedBackendKind -eq "llama-server" -and $startedBackendProc) {
+        if (-not $startedBackendProc.HasExited) {
+            & taskkill /T /F /PID $startedBackendProc.Id *> $null
+        }
+        Write-Host "[pi-sandbox] Managed llama-server stopped." -ForegroundColor Yellow
+    } elseif ($startedBackendKind -eq "sync-strata" -and $startedSyncLauncher) {
+        & $startedSyncLauncher down *> $null
+        Write-Host "[pi-sandbox] Managed Sync-Strata stopped." -ForegroundColor Yellow
     }
 }

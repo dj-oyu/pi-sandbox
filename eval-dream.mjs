@@ -63,7 +63,7 @@ function parseArgs(argv) {
   let workspace = null;
   let asJson = false;
   let useJudge = true;
-  let strataUrl = process.env.STRATA_URL || "http://127.0.0.1:8080";
+  let strataUrl = process.env.PI_BACKEND_URL || process.env.LLAMA_SERVER_URL || process.env.STRATA_URL || "http://127.0.0.1:8080";
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--run" && argv[i + 1]) runId = argv[++i];
     else if (argv[i] === "--workspace" && argv[i + 1]) workspace = argv[++i];

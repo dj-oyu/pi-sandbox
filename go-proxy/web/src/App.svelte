@@ -167,6 +167,23 @@
     connectSSE();
   }
 
+  let activeBackend = $derived(config?.backend === 'sync-strata' ? 'sync-strata' : 'llama-server');
+  let activeBackendPort = $derived(
+    activeBackend === 'llama-server' ? (config?.llamaPort || 8081) : (config?.strataPort || 8080)
+  );
+  let activeBackendLabel = $derived(activeBackend === 'llama-server' ? 'llama-server' : 'Strata');
+
+  async function switchBackend(next: string) {
+    try {
+      const updated = await apiFetch<any>('/admin/config', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backend: next })
+      });
+      config = updated;
+    } catch {}
+  }
+
   onMount(() => {
     const params = new URLSearchParams(window.location.search);
     const urlTok = params.get('token');
@@ -201,10 +218,21 @@
       SSE /admin/events
     </span>
     <span class="stat-inline">
-      <span class="dot ok"></span>sync-strata :{config?.strataPort || 8080}
+      <span class="dot ok"></span>
+      <select
+        class="mono"
+        value={activeBackend}
+        onchange={(e) => switchBackend((e.currentTarget as HTMLSelectElement).value)}
+        title="LLM Backend"
+        style="background:transparent;color:inherit;border:1px solid var(--border);border-radius:4px;padding:1px 4px;font-size:11px;"
+      >
+        <option value="sync-strata">sync-strata</option>
+        <option value="llama-server">llama-server</option>
+      </select>
+      :{activeBackendPort}
     </span>
     <span class="stat-inline">
-      Strata <strong style="color:var(--accent);">{strataSpeed !== null ? `${strataSpeed.toFixed(1)} tok/s` : '-- tok/s'}</strong>
+      {activeBackendLabel} <strong style="color:var(--accent);">{strataSpeed !== null ? `${strataSpeed.toFixed(1)} tok/s` : '-- tok/s'}</strong>
     </span>
     {#if config?.awsEmuPort}
       <span class="stat-inline"><span class="dot ok"></span>aws-emulator :{config.awsEmuPort}</span>

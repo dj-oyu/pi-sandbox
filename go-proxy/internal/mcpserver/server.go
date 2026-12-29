@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,11 +25,18 @@ import (
 
 type Config struct {
 	SandboxDir       string
+	Backend          string // "sync-strata" (default) | "llama-server"
 	StrataURL        string
+	LlamaURL         string
 	AllowedLocalRoot string
 	WorkspacesDir    string
 	ProxyToken       string
 	SyncLauncher     string
+	LlamaExe         string
+	LlamaModelsDir   string
+	LlamaModel       string
+	LlamaDraftModel  string
+	LlamaArgs        string
 
 	// Injectable hooks for tests (nil uses real host commands)
 	CheckStrataFn      func(ctx context.Context) ([]string, bool)
@@ -46,6 +54,7 @@ type RunParams struct {
 	RefsFiles   map[string]string `json:"refs_files,omitempty"`
 	Image       string            `json:"image,omitempty"`
 	Model       string            `json:"model,omitempty"`
+	Backend     string            `json:"backend,omitempty"`
 	Profile     string            `json:"profile,omitempty"`
 	EnableDream bool              `json:"enable_dream,omitempty"`
 }
@@ -240,8 +249,12 @@ func (s *Server) QueueItems() []QueueItem {
 }
 
 func New(cfg Config) *Server {
+	cfg.Backend = normalizeBackend(cfg.Backend)
 	if cfg.StrataURL == "" {
 		cfg.StrataURL = "http://127.0.0.1:8080"
+	}
+	if cfg.LlamaURL == "" {
+		cfg.LlamaURL = "http://127.0.0.1:8081"
 	}
 	if cfg.WorkspacesDir == "" && cfg.SandboxDir != "" {
 		cfg.WorkspacesDir = filepath.Join(cfg.SandboxDir, "workspaces")
@@ -251,6 +264,29 @@ func New(cfg Config) *Server {
 		jobs:          make(map[string]*jobEntry),
 		strataStartup: make(chan struct{}, 1),
 	}
+}
+
+func normalizeBackend(b string) string {
+	switch strings.ToLower(strings.TrimSpace(b)) {
+	case "sync-strata", "strata":
+		return "sync-strata"
+	default:
+		return "llama-server"
+	}
+}
+
+func (s *Server) backendURL(backend string) string {
+	if normalizeBackend(backend) == "llama-server" {
+		return s.cfg.LlamaURL
+	}
+	return s.cfg.StrataURL
+}
+
+func (s *Server) activeBackend(override string) string {
+	if strings.TrimSpace(override) != "" {
+		return normalizeBackend(override)
+	}
+	return normalizeBackend(s.cfg.Backend)
 }
 
 func (s *Server) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
@@ -323,7 +359,8 @@ func (s *Server) handleRPC(ctx context.Context, id json.RawMessage, method strin
 func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMessage) (string, bool) {
 	switch name {
 	case "pi_status":
-		models, online := s.checkStrata(ctx)
+		backend := s.activeBackend("")
+		models, online := s.checkBackend(ctx, backend)
 		jobs := s.listJobs()
 		queued, running := 0, 0
 		for _, job := range jobs {
@@ -335,6 +372,10 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 			}
 		}
 		raw, _ := json.MarshalIndent(map[string]any{
+			"backend":            backend,
+			"backend_url":        s.backendURL(backend),
+			"backend_online":     online,
+			"backend_models":     models,
 			"strata_online":      online,
 			"strata_models":      models,
 			"allowed_local_root": s.cfg.AllowedLocalRoot,
@@ -519,7 +560,11 @@ func (s *Server) startJob(ctx context.Context, p RunParams) (JobSnapshot, error)
 		defer cancel()
 		s.notifyJobsChanged()
 		defer s.notifyJobsChanged()
-		err := s.ensureStrataReady(jobCtx, entry.logs)
+		backend := s.activeBackend(p.Backend)
+		cleanupBackend, err := s.ensureBackendReady(jobCtx, backend, entry.logs)
+		if cleanupBackend != nil {
+			defer cleanupBackend()
+		}
 		if err == nil {
 			err = s.runTask(jobCtx, ws, refsDir, p, entry.logs)
 		}
@@ -588,13 +633,13 @@ func (s *Server) resolveLocalProject(project string) (string, error) {
 	return cand, nil
 }
 
-func (s *Server) checkStrata(ctx context.Context) ([]string, bool) {
+func (s *Server) checkBackend(ctx context.Context, backend string) ([]string, bool) {
 	if s.cfg.CheckStrataFn != nil {
 		return s.cfg.CheckStrataFn(ctx)
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(s.cfg.StrataURL, "/")+"/v1/models", nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(s.backendURL(backend), "/")+"/v1/models", nil)
 	if err != nil {
 		return nil, false
 	}
@@ -623,51 +668,149 @@ func (s *Server) checkStrata(ctx context.Context) ([]string, bool) {
 	return models, len(models) > 0
 }
 
-func (s *Server) ensureStrataReady(ctx context.Context, logOut io.Writer) error {
-	if _, ok := s.checkStrata(ctx); ok {
-		return nil
+func (s *Server) ensureBackendReady(ctx context.Context, backend string, logOut io.Writer) (func(), error) {
+	if _, ok := s.checkBackend(ctx, backend); ok {
+		return nil, nil
 	}
-	_, _ = io.WriteString(logOut, "Waiting for Sync-Strata startup\n")
+	label := "Sync-Strata"
+	if backend == "llama-server" {
+		label = "llama-server"
+	}
+	_, _ = fmt.Fprintf(logOut, "Waiting for %s startup\n", label)
 	select {
 	case s.strataStartup <- struct{}{}:
 		defer func() { <-s.strataStartup }()
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
-	if _, ok := s.checkStrata(ctx); ok {
-		return nil
+	if _, ok := s.checkBackend(ctx, backend); ok {
+		return nil, nil
 	}
 	startCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
+	var cleanup func()
 	if s.cfg.StartStrataFn != nil {
 		if err := s.cfg.StartStrataFn(startCtx); err != nil {
-			return fmt.Errorf("auto-start Sync-Strata failed: %w", err)
+			return nil, fmt.Errorf("auto-start %s failed: %w", label, err)
+		}
+	} else if backend == "llama-server" {
+		var err error
+		cleanup, err = s.startLlamaServer(ctx, logOut)
+		if err != nil {
+			return nil, err
 		}
 	} else {
 		cmd, err := s.strataStartCommand(startCtx)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		cmd.Stdout, cmd.Stderr = logOut, logOut
 		if err := cmd.Run(); err != nil {
 			if startCtx.Err() != nil {
-				return fmt.Errorf("Sync-Strata startup: %w", startCtx.Err())
+				return nil, fmt.Errorf("Sync-Strata startup: %w", startCtx.Err())
 			}
-			return fmt.Errorf("sync up --api-only failed: %w", err)
+			return nil, fmt.Errorf("sync up --api-only failed: %w", err)
 		}
 	}
-	deadline := time.Now().Add(60 * time.Second)
+	deadline := time.Now().Add(90 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, ok := s.checkStrata(ctx); ok {
-			return nil
+		if _, ok := s.checkBackend(ctx, backend); ok {
+			return cleanup, nil
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			if cleanup != nil {
+				cleanup()
+			}
+			return nil, ctx.Err()
 		case <-time.After(time.Second):
 		}
 	}
-	return errors.New("Sync-Strata did not become ready within 60s after sync up --api-only")
+	if cleanup != nil {
+		cleanup()
+	}
+	return nil, fmt.Errorf("%s did not become ready within 90s", label)
+}
+
+func (s *Server) startLlamaServer(ctx context.Context, logOut io.Writer) (func(), error) {
+	modelsDir := strings.TrimSpace(s.cfg.LlamaModelsDir)
+	if modelsDir == "" && s.cfg.SandboxDir != "" {
+		modelsDir = filepath.Join(s.cfg.SandboxDir, "models")
+	}
+	modelPath := strings.TrimSpace(s.cfg.LlamaModel)
+	if modelPath == "" && modelsDir != "" {
+		if matches, err := filepath.Glob(filepath.Join(modelsDir, "*.gguf")); err == nil {
+			sort.Strings(matches)
+			for _, m := range matches {
+				low := strings.ToLower(filepath.Base(m))
+				if strings.HasPrefix(low, "dflash") || strings.HasPrefix(low, "mmproj") {
+					continue
+				}
+				modelPath = m
+				break
+			}
+		}
+	}
+	if modelPath == "" {
+		return nil, fmt.Errorf("llama-server is not running at %s; start it with .\\start-llama-server.ps1 or set PI_LLAMA_MODEL / PI_LLAMA_MODELS_DIR", s.cfg.LlamaURL)
+	}
+	exe := strings.TrimSpace(s.cfg.LlamaExe)
+	if exe == "" {
+		if p, err := exec.LookPath("llama-server"); err == nil {
+			exe = p
+		} else if runtime.GOOS == "windows" && s.cfg.SandboxDir != "" {
+			sibling := filepath.Join(filepath.Dir(s.cfg.SandboxDir), "llama.cpp", "llama-server.exe")
+			if _, err := os.Stat(sibling); err == nil {
+				exe = sibling
+			}
+		}
+	}
+	if exe == "" {
+		exe = "llama-server"
+	}
+	host, port := "127.0.0.1", "8081"
+	if u, err := url.Parse(s.cfg.LlamaURL); err == nil {
+		if h := u.Hostname(); h != "" {
+			host = h
+		}
+		if p := u.Port(); p != "" {
+			port = p
+		}
+	}
+	args := []string{"-m", modelPath, "--host", host, "--port", port}
+	if strings.TrimSpace(s.cfg.LlamaArgs) != "" {
+		args = append(args, strings.Fields(s.cfg.LlamaArgs)...)
+	} else {
+		args = append(args, "-ngl", "99", "-fa", "on", "-c", "32768", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--jinja", "-np", "1", "-b", "2048", "-ub", "512")
+		draftPath := strings.TrimSpace(s.cfg.LlamaDraftModel)
+		if draftPath == "" {
+			for _, dir := range []string{filepath.Dir(modelPath), modelsDir} {
+				if dir == "" {
+					continue
+				}
+				if drafts, err := filepath.Glob(filepath.Join(dir, "dflash*.gguf")); err == nil && len(drafts) > 0 {
+					sort.Strings(drafts)
+					draftPath = drafts[0]
+					break
+				}
+			}
+		}
+		if draftPath != "" {
+			args = append(args, "-md", draftPath, "--spec-type", "draft-dflash", "--spec-draft-n-max", "15")
+		}
+	}
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Stdout, cmd.Stderr = logOut, logOut
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("failed to start llama-server (%s): %w", exe, err)
+	}
+	go func() { _ = cmd.Wait() }()
+	cleanup := func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
+	return cleanup, nil
 }
 
 func (s *Server) strataStartCommand(ctx context.Context) (*exec.Cmd, error) {
@@ -833,6 +976,8 @@ func (s *Server) runTask(ctx context.Context, workspace, refsDir string, p RunPa
 	if p.Model != "" {
 		args = append(args, "-Model", p.Model)
 	}
+	backend := s.activeBackend(p.Backend)
+	args = append(args, "-Backend", backend, "-BackendUrl", s.backendURL(backend), "-NoAutoStart")
 	if p.Profile == "aws-emulator" {
 		args = append(args, "-JobProfile", p.Profile)
 	}
@@ -948,12 +1093,12 @@ func toolSchemas() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "pi_status",
-			"description": "Check local Sync-Strata GPU LLM status, loaded models, and active pi-sandbox autonomous jobs.",
+			"description": "Check local LLM backend (sync-strata or llama-server) status, loaded models, and active pi-sandbox autonomous jobs.",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{}},
 		},
 		{
 			"name":        "pi_run",
-			"description": "Queue an autonomous pi-sandbox job on the local Sync-Strata GPU. One job runs at a time, in submission order. Returns job_id immediately.",
+			"description": "Queue an autonomous pi-sandbox job on the local GPU LLM backend. One job runs at a time, in submission order. Returns job_id immediately.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -963,7 +1108,8 @@ func toolSchemas() []map[string]any {
 					"prompt":       map[string]any{"type": "string", "description": "Autonomous task prompt (runs .pi/verifier.json self-improvement loop if present)"},
 					"refs_files":   map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Optional map of relative path -> content mounted read-only at /refs (prevents reward hacking and keeps repo clean)"},
 					"image":        map[string]any{"type": "string", "description": "Container image (default: pi-sandbox:latest, or pi-sandbox-web:latest)"},
-					"model":        map[string]any{"type": "string", "description": "Model ID (default: auto = loaded Sync-Strata model)"},
+					"model":        map[string]any{"type": "string", "description": "Model ID (default: auto = loaded backend model)"},
+					"backend":      map[string]any{"type": "string", "enum": []string{"sync-strata", "llama-server"}, "description": "Optional backend override (defaults to PI_BACKEND or sync-strata)"},
 					"profile":      map[string]any{"type": "string", "enum": []string{"default", "aws-emulator"}, "default": "default", "description": "Job startup profile. aws-emulator starts a job-local emulator and stops it before the next job."},
 					"enable_dream": map[string]any{"type": "boolean", "description": "Enable Dream self-consolidation harness"},
 				},

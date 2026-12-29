@@ -63,3 +63,29 @@ func TestSaaSPersistenceDPAPI(t *testing.T) {
 		t.Fatalf("expected decrypted key %q, got %q (keySet=%v)", keyVal, got.SaaSAPIKey, got.SaaSKeySet)
 	}
 }
+
+func TestBackendSelectionAndPersistence(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "saas-config.json")
+	t.Setenv("PI_BACKEND", "")
+	t.Setenv("LLAMA_SERVER_HOST", "")
+	t.Setenv("LLAMA_SERVER_PORT", "")
+
+	s := NewStore(RuntimeConfig{SaaSConfigPath: cfgPath})
+	if got := s.Get(); got.ActiveBackend() != BackendLlamaServer || got.ActiveBackendURL() != "http://127.0.0.1:8081" {
+		t.Fatalf("unexpected default backend: %s %s", got.ActiveBackend(), got.ActiveBackendURL())
+	}
+
+	b := "sync-strata"
+	p := 8089
+	s.Patch(PatchRequest{Backend: &b, StrataPort: &p})
+	got := s.Get()
+	if got.ActiveBackend() != BackendSyncStrata || got.ActiveBackendURL() != "http://127.0.0.1:8089" {
+		t.Fatalf("unexpected patched backend: %s %s", got.ActiveBackend(), got.ActiveBackendURL())
+	}
+
+	s2 := NewStore(RuntimeConfig{SaaSConfigPath: cfgPath})
+	got2 := s2.Get()
+	if got2.ActiveBackend() != BackendSyncStrata || got2.ActiveBackendURL() != "http://127.0.0.1:8089" {
+		t.Fatalf("unexpected reloaded backend: %s %s", got2.ActiveBackend(), got2.ActiveBackendURL())
+	}
+}

@@ -103,6 +103,31 @@ func NewService(cfg *config.Store, log *binlog.Logger, strataQueue *strata.Queue
 	return &Service{cfg: cfg, log: log, strataQueue: strataQueue}
 }
 
+func resolveDefaultModel(ctx context.Context, baseURL, backend string) string {
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/v1/models", nil)
+	if err == nil {
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var payload struct {
+					Data []struct {
+						ID string `json:"id"`
+					} `json:"data"`
+				}
+				if json.NewDecoder(resp.Body).Decode(&payload) == nil && len(payload.Data) > 0 && payload.Data[0].ID != "" {
+					return payload.Data[0].ID
+				}
+			}
+		}
+	}
+	if backend == config.BackendLlamaServer {
+		return "local"
+	}
+	return "qwen3.8-flash-next-sync-s"
+}
+
 func (s *Service) SetHub(h *events.Hub) {
 	s.hub = h
 }
@@ -133,19 +158,20 @@ func (s *Service) HandleStrataChat(w http.ResponseWriter, r *http.Request) {
 		}
 		msgs = append(msgs, Message{Role: "user", Content: req.Prompt})
 	}
+	c := s.cfg.Get()
+	backendURL := c.ActiveBackendURL()
 	if req.Model == "" {
-		req.Model = "qwen3.8-flash-next-sync-s"
+		req.Model = resolveDefaultModel(r.Context(), backendURL, c.ActiveBackend())
 	}
 
-	c := s.cfg.Get()
-	strataURL := fmt.Sprintf("http://%s:%d/v1/chat/completions", c.StrataHost, c.StrataPort)
-	reply, err := s.callChat(r.Context(), strataURL, "", req.Model, msgs, true)
+	chatURL := backendURL + "/v1/chat/completions"
+	reply, err := s.callChat(r.Context(), chatURL, "", req.Model, msgs, true)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
-	s.log.Write(map[string]any{"event": "strata_chat", "model": req.Model, "replyLen": len(reply)})
-	writeJSON(w, http.StatusOK, map[string]any{"model": req.Model, "reply": reply})
+	s.log.Write(map[string]any{"event": "strata_chat", "backend": c.ActiveBackend(), "model": req.Model, "replyLen": len(reply)})
+	writeJSON(w, http.StatusOK, map[string]any{"model": req.Model, "backend": c.ActiveBackend(), "reply": reply})
 }
 
 func (s *Service) HandleArenaRun(w http.ResponseWriter, r *http.Request) {
@@ -178,8 +204,9 @@ func (s *Service) HandleArenaRun(w http.ResponseWriter, r *http.Request) {
 	if req.Turns <= 0 || req.Turns > 12 {
 		req.Turns = 4
 	}
+	backendURL := c.ActiveBackendURL()
 	if req.StrataModel == "" {
-		req.StrataModel = "qwen3.8-flash-next-sync-s"
+		req.StrataModel = resolveDefaultModel(r.Context(), backendURL, c.ActiveBackend())
 	}
 	if req.SaaSBaseURL == "" {
 		req.SaaSBaseURL = c.SaaSBaseURL
@@ -201,7 +228,7 @@ func (s *Service) HandleArenaRun(w http.ResponseWriter, r *http.Request) {
 		if c.StrataSystem != "" {
 			req.StrataSystem = c.StrataSystem
 		} else {
-			req.StrataSystem = "You are Sync-Strata (local open-weight AI). Discuss concisely and technically with the peer AI."
+			req.StrataSystem = fmt.Sprintf("You are %s (local open-weight AI). Discuss concisely and technically with the peer AI.", c.ActiveBackendLabel())
 		}
 	}
 	if req.SaaSSystem == "" {
@@ -212,7 +239,7 @@ func (s *Service) HandleArenaRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	strataURL := fmt.Sprintf("http://%s:%d/v1/chat/completions", c.StrataHost, c.StrataPort)
+	strataURL := backendURL + "/v1/chat/completions"
 	saasFormat := c.SaaSAPIFormat
 	if saasFormat == "" {
 		saasFormat = "openai"

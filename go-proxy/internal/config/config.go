@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,13 +10,32 @@ import (
 	"time"
 )
 
+const (
+	BackendSyncStrata  = "sync-strata"
+	BackendLlamaServer = "llama-server"
+)
+
+func NormalizeBackend(b string) string {
+	switch strings.ToLower(strings.TrimSpace(b)) {
+	case "llama-server", "llama.cpp", "llamacpp", "llama":
+		return BackendLlamaServer
+	case "sync-strata", "strata":
+		return BackendSyncStrata
+	default:
+		return ""
+	}
+}
+
 type RuntimeConfig struct {
-	BindHost           string   `json:"bindHost"`
-	APIPort            int      `json:"apiPort"`
-	EgressPort         int      `json:"egressPort"`
-	StrataHost         string   `json:"strataHost"`
-	StrataPort         int      `json:"strataPort"`
-	StrataConcurrency  int      `json:"strataConcurrency"`
+	BindHost           string            `json:"bindHost"`
+	APIPort            int               `json:"apiPort"`
+	EgressPort         int               `json:"egressPort"`
+	Backend            string            `json:"backend"`
+	StrataHost         string            `json:"strataHost"`
+	StrataPort         int               `json:"strataPort"`
+	LlamaHost          string            `json:"llamaHost"`
+	LlamaPort          int               `json:"llamaPort"`
+	StrataConcurrency  int               `json:"strataConcurrency"`
 	ProxyToken         string            `json:"-"`
 	TrustLoopbackAdmin bool              `json:"-"`
 	Workspace          string            `json:"workspace"`
@@ -63,9 +83,58 @@ type SaaSPreset struct {
 	SaaSSystem   string            `json:"saasSystem,omitempty"`
 }
 
+func (c RuntimeConfig) ActiveBackend() string {
+	if b := NormalizeBackend(c.Backend); b != "" {
+		return b
+	}
+	return BackendLlamaServer
+}
+
+func (c RuntimeConfig) ActiveBackendHost() string {
+	if c.ActiveBackend() == BackendLlamaServer {
+		if c.LlamaHost != "" {
+			return c.LlamaHost
+		}
+		return "127.0.0.1"
+	}
+	if c.StrataHost != "" {
+		return c.StrataHost
+	}
+	return "127.0.0.1"
+}
+
+func (c RuntimeConfig) ActiveBackendPort() int {
+	if c.ActiveBackend() == BackendLlamaServer {
+		if c.LlamaPort > 0 {
+			return c.LlamaPort
+		}
+		return 8081
+	}
+	if c.StrataPort > 0 {
+		return c.StrataPort
+	}
+	return 8080
+}
+
+func (c RuntimeConfig) ActiveBackendURL() string {
+	return fmt.Sprintf("http://%s:%d", c.ActiveBackendHost(), c.ActiveBackendPort())
+}
+
+func (c RuntimeConfig) ActiveBackendLabel() string {
+	if c.ActiveBackend() == BackendLlamaServer {
+		return "llama-server"
+	}
+	return "Sync-Strata"
+}
+
 type PatchRequest struct {
 	Workspace         *string            `json:"workspace"`
 	AllowedHosts      *[]string          `json:"allowedHosts"`
+	Backend           *string            `json:"backend"`
+	StrataHost        *string            `json:"strataHost"`
+	StrataPort        *int               `json:"strataPort"`
+	LlamaHost         *string            `json:"llamaHost"`
+	LlamaPort         *int               `json:"llamaPort"`
 	StrataConcurrency *int               `json:"strataConcurrency"`
 	AutoHealEnabled   *bool              `json:"autoHealEnabled"`
 	HealthIntervalSec *int               `json:"healthIntervalSec"`
@@ -88,6 +157,23 @@ type Store struct {
 }
 
 func NewStore(initial RuntimeConfig) *Store {
+	if b := NormalizeBackend(initial.Backend); b != "" {
+		initial.Backend = b
+	} else {
+		initial.Backend = BackendLlamaServer
+	}
+	if initial.StrataHost == "" {
+		initial.StrataHost = "127.0.0.1"
+	}
+	if initial.StrataPort <= 0 {
+		initial.StrataPort = 8080
+	}
+	if initial.LlamaHost == "" {
+		initial.LlamaHost = "127.0.0.1"
+	}
+	if initial.LlamaPort <= 0 {
+		initial.LlamaPort = 8081
+	}
 	if initial.SaaSAPIFormat == "" {
 		initial.SaaSAPIFormat = "openai"
 	}
@@ -136,6 +222,23 @@ func (s *Store) Patch(p PatchRequest) RuntimeConfig {
 			}
 		}
 		s.cfg.AllowedHosts = norm
+	}
+	if p.Backend != nil {
+		if b := NormalizeBackend(*p.Backend); b != "" {
+			s.cfg.Backend = b
+		}
+	}
+	if p.StrataHost != nil && strings.TrimSpace(*p.StrataHost) != "" {
+		s.cfg.StrataHost = strings.TrimSpace(*p.StrataHost)
+	}
+	if p.StrataPort != nil && *p.StrataPort >= 1 && *p.StrataPort <= 65535 {
+		s.cfg.StrataPort = *p.StrataPort
+	}
+	if p.LlamaHost != nil && strings.TrimSpace(*p.LlamaHost) != "" {
+		s.cfg.LlamaHost = strings.TrimSpace(*p.LlamaHost)
+	}
+	if p.LlamaPort != nil && *p.LlamaPort >= 1 && *p.LlamaPort <= 65535 {
+		s.cfg.LlamaPort = *p.LlamaPort
 	}
 	if p.StrataConcurrency != nil && *p.StrataConcurrency >= 1 && *p.StrataConcurrency <= 16 {
 		s.cfg.StrataConcurrency = *p.StrataConcurrency
@@ -207,6 +310,11 @@ type persistedPreset struct {
 }
 
 type persistedSaaS struct {
+	Backend          string            `json:"backend,omitempty"`
+	StrataHost       string            `json:"strataHost,omitempty"`
+	StrataPort       int               `json:"strataPort,omitempty"`
+	LlamaHost        string            `json:"llamaHost,omitempty"`
+	LlamaPort        int               `json:"llamaPort,omitempty"`
 	SaaSLabel        string            `json:"saasLabel,omitempty"`
 	SaaSAPIFormat    string            `json:"saasApiFormat,omitempty"`
 	SaaSAuthType     string            `json:"saasAuthType,omitempty"`
@@ -321,6 +429,21 @@ func (s *Store) loadSaaSConfig() {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return
 	}
+	if b := NormalizeBackend(p.Backend); b != "" && os.Getenv("PI_BACKEND") == "" {
+		s.cfg.Backend = b
+	}
+	if p.StrataHost != "" && os.Getenv("STRATA_HOST") == "" {
+		s.cfg.StrataHost = p.StrataHost
+	}
+	if p.StrataPort >= 1 && p.StrataPort <= 65535 && os.Getenv("STRATA_PORT") == "" {
+		s.cfg.StrataPort = p.StrataPort
+	}
+	if p.LlamaHost != "" && os.Getenv("LLAMA_SERVER_HOST") == "" {
+		s.cfg.LlamaHost = p.LlamaHost
+	}
+	if p.LlamaPort >= 1 && p.LlamaPort <= 65535 && os.Getenv("LLAMA_SERVER_PORT") == "" {
+		s.cfg.LlamaPort = p.LlamaPort
+	}
 	if p.SaaSLabel != "" {
 		s.cfg.SaaSLabel = p.SaaSLabel
 	}
@@ -400,6 +523,11 @@ func (s *Store) saveSaaSConfigLocked() {
 		})
 	}
 	p := persistedSaaS{
+		Backend:          s.cfg.ActiveBackend(),
+		StrataHost:       s.cfg.StrataHost,
+		StrataPort:       s.cfg.StrataPort,
+		LlamaHost:        s.cfg.LlamaHost,
+		LlamaPort:        s.cfg.LlamaPort,
 		SaaSLabel:        s.cfg.SaaSLabel,
 		SaaSAPIFormat:    s.cfg.SaaSAPIFormat,
 		SaaSAuthType:     s.cfg.SaaSAuthType,

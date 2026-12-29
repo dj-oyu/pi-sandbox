@@ -83,12 +83,30 @@ func NewAPIHandler(d ServerDeps) http.Handler {
 	if d.speed == nil {
 		d.speed = &speedTracker{}
 	}
-	c := d.Cfg.Get()
-	strataURL, _ := url.Parse(fmt.Sprintf("http://%s:%d", c.StrataHost, c.StrataPort))
-	strataRP := httputil.NewSingleHostReverseProxy(strataURL)
-	strataRP.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		d.APILog.Write(map[string]any{"event": "upstream_error", "url": r.URL.RequestURI(), "error": err.Error()})
-		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "Bad Gateway", "detail": err.Error()})
+	strataRP := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			target, err := url.Parse(d.Cfg.Get().ActiveBackendURL())
+			if err != nil {
+				target, _ = url.Parse("http://127.0.0.1:8080")
+			}
+			pr.SetURL(target)
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			cur := d.Cfg.Get()
+			d.APILog.Write(map[string]any{
+				"event":   "upstream_error",
+				"backend": cur.ActiveBackend(),
+				"target":  cur.ActiveBackendURL(),
+				"url":     r.URL.RequestURI(),
+				"error":   err.Error(),
+			})
+			writeJSON(w, http.StatusBadGateway, map[string]string{
+				"error":   "Bad Gateway",
+				"backend": cur.ActiveBackend(),
+				"target":  cur.ActiveBackendURL(),
+				"detail":  err.Error(),
+			})
+		},
 	}
 	uiHandler := ui.Handler()
 
@@ -515,6 +533,7 @@ func handleStrataProxy(d ServerDeps, rp *httputil.ReverseProxy, w http.ResponseW
 
 	d.APILog.Write(map[string]any{
 		"event":      "api_call",
+		"backend":    d.Cfg.Get().ActiveBackend(),
 		"remoteIp":   r.RemoteAddr,
 		"method":     r.Method,
 		"url":        r.URL.RequestURI(),
