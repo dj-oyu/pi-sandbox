@@ -561,6 +561,7 @@ func (s *Server) startJob(ctx context.Context, p RunParams) (JobSnapshot, error)
 		defer cancel()
 		s.notifyJobsChanged()
 		defer s.notifyJobsChanged()
+		go s.notifyHook(entry.snapshot(), "running", "pi-sandbox job started")
 		backend := s.activeBackend(p.Backend)
 		cleanupBackend, err := s.ensureBackendReady(jobCtx, backend, entry.logs)
 		if cleanupBackend != nil {
@@ -574,12 +575,19 @@ func (s *Server) startJob(ctx context.Context, p RunParams) (JobSnapshot, error)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || jobCtx.Err() != nil {
 				entry.finish(JobCancelled, sha, tampered, "cancelled")
+				go s.notifyHook(entry.snapshot(), "closed", "pi-sandbox job cancelled")
 				return
 			}
 			entry.finish(JobFailed, sha, tampered, err.Error())
+			go s.notifyHook(entry.snapshot(), "failed", "pi-sandbox job failed: "+err.Error())
 			return
 		}
 		entry.finish(JobCompleted, sha, tampered, "")
+		summary := "pi-sandbox job completed"
+		if len(sha) >= 7 {
+			summary += " (" + sha[:7] + ")"
+		}
+		go s.notifyHook(entry.snapshot(), "done", summary)
 	}
 
 	snap := entry.snapshot()
