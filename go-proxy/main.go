@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -52,6 +54,7 @@ func generateToken() string {
 func runMCPServer() {
 	exeDir, _ := os.Executable()
 	baseDir := envStr("PI_SANDBOX_DIR", filepath.Dir(exeDir))
+	loadEnvLocal(filepath.Join(baseDir, ".env.local"))
 	backend := envStr("PI_BACKEND", config.BackendLlamaServer)
 	strataHost := envStr("STRATA_HOST", "127.0.0.1")
 	strataPort := envInt("STRATA_PORT", 8080)
@@ -108,6 +111,7 @@ func runExportCLI(args []string) {
 func runServe() {
 	exeDir, _ := os.Executable()
 	baseDir := filepath.Dir(exeDir)
+	loadEnvLocal(filepath.Join(baseDir, ".env.local"))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -277,6 +281,36 @@ func envStr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// loadEnvLocal loads KEY=VALUE pairs from an optional local override file
+// without overwriting environment variables that are already set.
+func loadEnvLocal(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		if k == "" || os.Getenv(k) != "" {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			v = v[1 : len(v)-1]
+		}
+		_ = os.Setenv(k, v)
+	}
 }
 
 func envInt(k string, def int) int {
