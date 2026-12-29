@@ -31,6 +31,12 @@ param(
     [switch]$NoDFlash,
 
     [Parameter(Mandatory = $false)]
+    [string]$MmprojPath = "",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$NoMmproj,
+
+    [Parameter(Mandatory = $false)]
     [string]$LlamaServerExe = "",
 
     [Parameter(ValueFromRemainingArguments = $true)]
@@ -63,6 +69,9 @@ if (-not $ModelPath -and $env:PI_LLAMA_MODEL) {
 }
 if (-not $DraftModelPath -and $env:PI_LLAMA_DRAFT_MODEL) {
     $DraftModelPath = $env:PI_LLAMA_DRAFT_MODEL
+}
+if (-not $MmprojPath -and $env:PI_LLAMA_MMPROJ) {
+    $MmprojPath = $env:PI_LLAMA_MMPROJ
 }
 if (-not $LlamaServerExe -and $env:PI_LLAMA_EXE) {
     $LlamaServerExe = $env:PI_LLAMA_EXE
@@ -125,6 +134,20 @@ if (-not $NoDFlash -and -not $DraftModelPath) {
     }
 }
 
+# Auto-detect optional mmproj vision projector
+if (-not $NoMmproj -and -not $MmprojPath) {
+    foreach ($dir in @((Split-Path -Parent $ModelPath), $ModelsDir)) {
+        if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { continue }
+        $mmFound = Get-ChildItem -Path $dir -Recurse -Filter "mmproj*.gguf" -ErrorAction SilentlyContinue |
+            Sort-Object Name |
+            Select-Object -First 1
+        if ($mmFound) {
+            $MmprojPath = $mmFound.FullName
+            break
+        }
+    }
+}
+
 $argsList = @(
     "-m", $ModelPath,
     "--host", $HostAddr,
@@ -139,6 +162,9 @@ $argsList = @(
     "-b", "2048",
     "-ub", "512"
 )
+if (-not $NoMmproj -and $MmprojPath -and (Test-Path -LiteralPath $MmprojPath)) {
+    $argsList += @("--mmproj", $MmprojPath)
+}
 if (-not $NoDFlash -and $DraftModelPath -and (Test-Path -LiteralPath $DraftModelPath)) {
     $argsList += @(
         "-md", $DraftModelPath,
@@ -152,6 +178,9 @@ if ($ExtraArgs) {
 
 Write-Host "[llama-server] Exe:   $LlamaServerExe" -ForegroundColor Cyan
 Write-Host "[llama-server] Model: $ModelPath" -ForegroundColor Cyan
+if (-not $NoMmproj -and $MmprojPath -and (Test-Path -LiteralPath $MmprojPath)) {
+    Write-Host "[llama-server] Vision: $MmprojPath" -ForegroundColor Cyan
+}
 if (-not $NoDFlash -and $DraftModelPath -and (Test-Path -LiteralPath $DraftModelPath)) {
     Write-Host "[llama-server] Draft: $DraftModelPath (draft-dflash, max=$DraftMax)" -ForegroundColor Magenta
 }

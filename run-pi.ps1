@@ -183,7 +183,7 @@ if (-not $detectedModel -and -not $NoAutoStart) {
         $llamaErrLog = Join-Path $LogsDir "llama-server.err.log"
         Write-Host "[pi-sandbox] $backendLabel is not running at $BackendUrl; starting automatically..." -ForegroundColor Yellow
         $startedBackendProc = Start-Process -FilePath "pwsh" `
-            -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $llamaScript, "-HostAddr", $bu.Host, "-Port", "$($bu.Port)") `
+            -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $llamaScript, "-HostAddr", $bu.Host, "-Port", "$($bu.Port)", "-NoMmproj") `
             -PassThru -WindowStyle Hidden `
             -RedirectStandardOutput $llamaOutLog `
             -RedirectStandardError $llamaErrLog

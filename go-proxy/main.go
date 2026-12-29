@@ -78,6 +78,7 @@ func runMCPServer() {
 		LlamaModelsDir:   os.Getenv("PI_LLAMA_MODELS_DIR"),
 		LlamaModel:       os.Getenv("PI_LLAMA_MODEL"),
 		LlamaDraftModel:  os.Getenv("PI_LLAMA_DRAFT_MODEL"),
+		LlamaMmproj:      os.Getenv("PI_LLAMA_MMPROJ"),
 		LlamaArgs:        os.Getenv("PI_LLAMA_ARGS"),
 	})
 	cleanup, err := startProxyRuntime(ctx, baseDir, proxyToken, true, false, srv)

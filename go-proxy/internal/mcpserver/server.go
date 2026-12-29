@@ -36,6 +36,7 @@ type Config struct {
 	LlamaModelsDir   string
 	LlamaModel       string
 	LlamaDraftModel  string
+	LlamaMmproj      string
 	LlamaArgs        string
 
 	// Injectable hooks for tests (nil uses real host commands)
@@ -782,6 +783,10 @@ func (s *Server) startLlamaServer(ctx context.Context, logOut io.Writer) (func()
 		args = append(args, strings.Fields(s.cfg.LlamaArgs)...)
 	} else {
 		args = append(args, "-ngl", "99", "-fa", "on", "-c", "65536", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0", "--jinja", "-np", "1", "-b", "2048", "-ub", "512")
+		// Attach mmproj only when explicitly configured via PI_LLAMA_MMPROJ (keep VRAM headroom for pi-sandbox runs).
+		if mmprojPath := strings.TrimSpace(s.cfg.LlamaMmproj); mmprojPath != "" {
+			args = append(args, "--mmproj", mmprojPath)
+		}
 		draftPath := strings.TrimSpace(s.cfg.LlamaDraftModel)
 		if draftPath == "" {
 			for _, dir := range []string{filepath.Dir(modelPath), modelsDir} {
