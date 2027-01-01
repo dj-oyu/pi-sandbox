@@ -21,6 +21,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"pi-proxy/internal/strata"
 )
 
 type Config struct {
@@ -652,6 +654,9 @@ func (s *Server) checkBackend(ctx context.Context, backend string) ([]string, bo
 	if err != nil {
 		return nil, false
 	}
+	if key := strata.KeyFor(backend, req.URL.String()); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, false
@@ -847,6 +852,10 @@ func (s *Server) strataStartCommand(ctx context.Context) (*exec.Cmd, error) {
 		launcher = "sync"
 	}
 	env := os.Environ()
+	if key := strata.APIKey(); key != "" {
+		// The engine may run from another SYNC_HOME (below), which would have a key of its own.
+		env = append(env, "STRATA_API_KEY="+key)
+	}
 	if os.Getenv("SYNC_HOME") == "" && s.cfg.WorkspacesDir != "" {
 		// Keep writable engine state separate from the desktop profile when provisioned.
 		stateDir := filepath.Join(s.cfg.WorkspacesDir, ".sync-strata")
@@ -859,14 +868,15 @@ func (s *Server) strataStartCommand(ctx context.Context) (*exec.Cmd, error) {
 			env = append(env, "SYNC_HOME="+stateDir, "TMPDIR="+tempDir)
 		}
 	}
+	// Only this machine uses an engine started here, so --host overrides the lan_api setting.
 	if ext := filepath.Ext(launcher); runtime.GOOS == "windows" &&
 		(strings.EqualFold(ext, ".cmd") || strings.EqualFold(ext, ".bat")) {
 		cmd := exec.CommandContext(ctx, "pwsh", "-NoProfile", "-NonInteractive", "-Command",
-			"& $env:PI_SYNC_LAUNCHER up --api-only; exit $LASTEXITCODE")
+			"& $env:PI_SYNC_LAUNCHER up --api-only --host 127.0.0.1; exit $LASTEXITCODE")
 		cmd.Env = append(env, "PI_SYNC_LAUNCHER="+launcher)
 		return cmd, nil
 	}
-	cmd := exec.CommandContext(ctx, launcher, "up", "--api-only")
+	cmd := exec.CommandContext(ctx, launcher, "up", "--api-only", "--host", "127.0.0.1")
 	cmd.Env = env
 	return cmd, nil
 }
