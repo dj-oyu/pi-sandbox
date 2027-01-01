@@ -36,7 +36,7 @@ func TestStrataStartFindsSiblingWindowsLauncher(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, err := cmd.CombinedOutput()
-	want := "up --api-only\n\"" + stateDir + "\"\n\"" + filepath.Join(stateDir, "tmp") + "\""
+	want := "up --api-only --host 127.0.0.1\n\"" + stateDir + "\"\n\"" + filepath.Join(stateDir, "tmp") + "\""
 	if err != nil || strings.TrimSpace(strings.ReplaceAll(string(out), "\r\n", "\n")) != want {
 		t.Fatalf("unexpected launcher result: %v (%q)", err, out)
 	}

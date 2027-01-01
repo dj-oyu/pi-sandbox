@@ -108,6 +108,9 @@ func resolveDefaultModel(ctx context.Context, baseURL, backend string) string {
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/v1/models", nil)
 	if err == nil {
+		if key := strata.KeyFor(backend, baseURL); key != "" {
+			req.Header.Set("Authorization", "Bearer "+key)
+		}
 		if resp, err := http.DefaultClient.Do(req); err == nil {
 			defer resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
@@ -165,7 +168,7 @@ func (s *Service) HandleStrataChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	chatURL := backendURL + "/v1/chat/completions"
-	reply, err := s.callChat(r.Context(), chatURL, "", req.Model, msgs, true)
+	reply, err := s.callChat(r.Context(), chatURL, strata.KeyFor(c.ActiveBackend(), chatURL), req.Model, msgs, true)
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
@@ -283,7 +286,7 @@ func (s *Service) HandleArenaRun(w http.ResponseWriter, r *http.Request) {
 		var transcript []ArenaTurn
 		for i := 1; i <= req.Turns; i++ {
 			if i%2 == 1 {
-				reply, filesRead, errsRead, err := s.callModelWithTools(bgCtx, c, "openai", strataURL, "", req.StrataModel, strataMsgs, allowedSet, req.AllowErrors, true)
+				reply, filesRead, errsRead, err := s.callModelWithTools(bgCtx, c, "openai", strataURL, strata.KeyFor(c.ActiveBackend(), strataURL), req.StrataModel, strataMsgs, allowedSet, req.AllowErrors, true)
 				if err != nil {
 					if s.hub != nil {
 						s.hub.Publish("arena_error", map[string]any{"topic": req.Topic, "error": err.Error()})
@@ -752,6 +755,8 @@ func (s *Service) doModelRequest(ctx context.Context, c config.RuntimeConfig, fo
 		for k, v := range c.SaaSExtraHeaders {
 			req.Header.Set(k, v)
 		}
+	} else if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
 	}
 	resp, err := (&http.Client{Timeout: 300 * time.Second}).Do(req)
 	if err != nil {

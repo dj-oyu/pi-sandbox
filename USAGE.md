@@ -84,6 +84,7 @@
 | `PI_PROXY_BIND` | `0.0.0.0` | 両サーバの bind host |
 | `PI_API_PROXY_PORT` / `PI_EGRESS_PROXY_PORT` | `18080` / `18888` | API/管理 と egress |
 | `STRATA_HOST` / `STRATA_PORT` | `127.0.0.1` / `8080` | 転送先エンジン |
+| `STRATA_API_KEY` | – | Sync-Strata の API 鍵。通常は不要で、同じ PC の Sync-Strata には `sync key` の保存済みの鍵を自動で使う。別の PC の Sync-Strata につなぐときだけ設定する |
 | `PI_STRATA_CONCURRENCY` | `1` | Strata セマフォ（>1 は GPU が詰まりやすいので推奨外）。PATCH でも可 (§8) |
 | `PI_PROXY_TOKEN` | run スクリプトが自動生成 | 認証トークン。**再利用したい時だけ先に設定**（run は生成せずそれを使う） |
 | `PI_WORKSPACE` | – | `/admin/fs/*`・LSP・gh・esp-idf の基準パス（run が自動設定） |
@@ -239,6 +240,7 @@ node .\eval-dream.mjs [--run <runId>] [--workspace <path>] [--no-judge] [--strat
 - `pi_run` の `profile` は `default`（省略時）または `aws-emulator`。AWS プロファイルではローカルの `aws-emulator:latest` をジョブ専用に起動し、TLS ヘルスチェック後にジョブに認証ファイルと接続先を渡す。終了やキャンセルの際はエミュレーターの停止後に次のジョブへ進む。
 - AWS プロファイルの接続先は `AWS_ENDPOINT_URL`。pi コンテナはエミュレーターとネットワークを共有し、発行された認証ファイルを読み取り専用で使う。ポートはホストのループバックだけに公開し、テレメトリは無効。
 - 実行時に必要に応じて Sync-Strata を起動する。Windows では PATH と pi-sandbox の隣の `sync-strata` を探す。別の場所にインストールした場合は `PI_SYNC_LAUNCHER` にランチャーの絶対パスを指定する。
+- pi-sandbox が起動した Sync-Strata は `127.0.0.1` だけで待ち受け、`lan_api` が on でも LAN に公開しない。先に起動していた Sync-Strata には、LAN に公開されていてもそのまま接続する。鍵はコンテナーに渡さず、ホストのプロキシが付ける。
 - デスクトップの実行状態に書き込めない場合は、ジョブの親ディレクトリ（`PI_WORKSPACES_DIR`、既定は `workspaces`）の `.sync-strata/settings.json` に `models_dir` を設定する。モデル本体を共用し、MCP の起動記録は `.sync-strata` に保存する。`SYNC_HOME` が指定されている場合はそちらを使う。
 - `-Model auto` はエンジン起動後に解決する。モデル ID が分かっている場合は `-Model <id>` で指定できる。
 - dsh（会話 UI）は `sync up` が起こし、URL は `sync gui-url`。`--api-only` / `--no-gui` で分離できる。`sync chat --preset speed|quality`、`sync doctor [--ssd]`、`sync down --engine|--dsh` も使える。

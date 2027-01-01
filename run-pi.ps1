@@ -156,9 +156,25 @@ if (-not $BackendUrl) {
 $BackendUrl = $BackendUrl.TrimEnd('/')
 $backendLabel = if ($Backend -eq "llama-server") { "llama-server" } else { "Sync-Strata" }
 
+# The key Sync-Strata asks for: STRATA_API_KEY, else the one its launcher keeps (`sync key`).
+# The same rules as go-proxy/internal/strata/key.go: the stored key only goes to this machine.
+function Get-StrataKey([string]$Url) {
+    if ($env:STRATA_API_KEY) { return $env:STRATA_API_KEY.Trim() }
+    if ($Backend -ne "sync-strata" -or -not ([uri]$Url).IsLoopback) { return "" }
+    $syncHome = if ($env:SYNC_HOME) { $env:SYNC_HOME } else { Join-Path $env:LOCALAPPDATA "SyncStrata" }
+    $file = Join-Path $syncHome "run\private\api-key"
+    if (-not (Test-Path -LiteralPath $file)) { return "" }
+    return "$(Get-Content -LiteralPath $file -TotalCount 1)".Trim()
+}
+
 function Test-BackendOnline([string]$Url) {
+    $headers = @{}
+    if ($Backend -eq "sync-strata") {
+        $key = Get-StrataKey $Url
+        if ($key) { $headers["Authorization"] = "Bearer $key" }
+    }
     try {
-        $r = Invoke-RestMethod -Uri "$Url/v1/models" -TimeoutSec 2 -ErrorAction Stop
+        $r = Invoke-RestMethod -Uri "$Url/v1/models" -Headers $headers -TimeoutSec 2 -ErrorAction Stop
         if ($r.data -and $r.data[0].id) { return $r.data[0].id }
         return "__ok__"
     } catch {
@@ -201,7 +217,8 @@ if (-not $detectedModel -and -not $NoAutoStart) {
             throw "Sync-Strata launcher not found; set PI_SYNC_LAUNCHER or start Sync-Strata manually."
         }
         Write-Host "[pi-sandbox] $backendLabel is not running at $BackendUrl; starting automatically via $syncLauncher..." -ForegroundColor Yellow
-        & $syncLauncher up --api-only
+        # Only pi uses this engine: --host keeps it off the LAN whatever the lan_api setting says.
+        & $syncLauncher up --api-only --host 127.0.0.1
         if ($LASTEXITCODE -ne 0) {
             throw "Sync-Strata auto-start failed (exit $LASTEXITCODE)."
         }

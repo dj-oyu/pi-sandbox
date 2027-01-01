@@ -90,6 +90,10 @@ func NewAPIHandler(d ServerDeps) http.Handler {
 				target, _ = url.Parse("http://127.0.0.1:8080")
 			}
 			pr.SetURL(target)
+			// handleStrataProxy took the caller's token out; Sync-Strata wants its own key.
+			if key := strata.KeyFor(d.Cfg.Get().ActiveBackend(), target.String()); key != "" {
+				pr.Out.Header.Set("Authorization", "Bearer "+key)
+			}
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			cur := d.Cfg.Get()
